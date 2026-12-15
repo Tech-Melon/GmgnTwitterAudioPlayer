@@ -1599,6 +1599,12 @@ function getTtsRuntimeConfig(source) {
 
 const TtsLang = typeof GmgnTtsLang !== 'undefined' ? GmgnTtsLang : null;
 
+/** 名字 / 代币名等插槽值：含韩文或假名时加不可见边界标记，纯中英文原样返回 */
+function markSpeechSlot(value) {
+    if (TtsLang) return TtsLang.markSlot(value);
+    return String(value == null ? '' : value);
+}
+
 async function fetchRemoteTtsBlob(text, voice, rate, pitch) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
@@ -1637,7 +1643,12 @@ async function loadTtsAudioBlob(text, source = 'twitter') {
                     (partText, partVoice) => fetchRemoteTtsBlob(partText, partVoice, rate, pitch),
                     (blobs) => stitchTtsBlobs(blobs)
                 )
-                : await fetchRemoteTtsBlob(textChunk, voice, rate, pitch);
+                : await fetchRemoteTtsBlob(
+                    TtsLang ? TtsLang.stripMarks(textChunk) : textChunk,
+                    voice,
+                    rate,
+                    pitch
+                );
             await idb.set(cacheKey, blob);
             return blob;
         })();
@@ -1674,7 +1685,7 @@ function _extractTwitterNames(triggers) {
         if (!t || typeof t.id !== 'string') return;
         const decision = classifyTwitterPlay(t);
         if (decision.playTts !== true) return;
-        const name = decision.speakerName || t.name || decision.twitterId;
+        const name = markSpeechSlot(decision.speakerName || t.name || decision.twitterId);
         counts.set(name, (counts.get(name) || 0) + 1);
     });
     return Array.from(counts.entries())
@@ -1721,9 +1732,10 @@ function buildWalletSpeechParts(item) {
     if (!item) return [];
     // 👥 多钱包同买提醒：整句已在入队时渲染好，直接送 TTS
     if (item.multiBuyText) return [item.multiBuyText];
-    const sym = formatTokenNameForSpeech(item.tokenSymbol);
+    const sym = markSpeechSlot(formatTokenNameForSpeech(item.tokenSymbol));
     return buildWalletSingleSpeechParts({
         ...item,
+        rename: markSpeechSlot(item.rename),
         tokenSymbol: sym,
         chainSpeakAs: item.chainSpeakAs != null ? item.chainSpeakAs : resolveWalletSpeakAs(item.n)
     });
@@ -1734,7 +1746,7 @@ function buildWalletSpeechGroups(items) {
     items.filter(Boolean).forEach((item) => {
         const isClearAll = item.ooc === 1;
         let groupAction = item.action;
-        let tokenSymbol = formatTokenNameForSpeech(item.tokenSymbol);
+        let tokenSymbol = markSpeechSlot(formatTokenNameForSpeech(item.tokenSymbol));
         if (item.action === 'sell') {
             groupAction = isClearAll ? 'sellClear' : 'sellReduce';
         }
@@ -1753,7 +1765,8 @@ function buildWalletSpeechGroups(items) {
             });
         }
         const group = groups.get(key);
-        group.nameCounts.set(item.rename, (group.nameCounts.get(item.rename) || 0) + 1);
+        const speechName = markSpeechSlot(item.rename);
+        group.nameCounts.set(speechName, (group.nameCounts.get(speechName) || 0) + 1);
         group.itemCount += 1;
         group.lastQueuedAt = Math.max(
             group.lastQueuedAt,
@@ -3427,7 +3440,8 @@ function playTwitterDirectly(triggers, fingerprints) {
         // 双保险：专属铃能响的账号绝不念名；没铃才走 TTS
         if (decision.playExclusive || decision.playTts !== true) return;
 
-        const speakerName = decision.speakerName;
+        // 与 _extractTwitterNames 一致地标记插槽，保证预热文本与实际播报文本相同（缓存命中）
+        const speakerName = markSpeechSlot(decision.speakerName);
 
         if (configCache.enableTTS !== false) {
             ttsNameCounts.set(speakerName, (ttsNameCounts.get(speakerName) || 0) + 1);
@@ -3603,7 +3617,7 @@ function schedulePendingWalletSell(item) {
     if (!item || !item.txStateKey) return;
     cancelPendingWalletSell(item.txStateKey);
     // processed 等待 confirm 的窗口内先准备高复用的钱包名片段。
-    prefetchTTSToCache(item.rename, 'wallet');
+    prefetchTTSToCache(markSpeechSlot(item.rename), 'wallet');
     const record = { item, timer: null };
     record.timer = setTimeout(() => {
         if (pendingWalletSellConfirms.get(item.txStateKey) !== record) return;
@@ -4011,11 +4025,12 @@ async function handleWalletMsg(e) {
             now
         });
         if (multiBuy.triggered) {
+            // 插槽值加不可见标记：用户自定义模板里的中文与外文名字边界由标记确定
             multiBuyText = renderMultiBuyTemplate(multiBuyConfig.template, {
-                token: formatTokenNameForSpeech(tokenSymbol),
+                token: markSpeechSlot(formatTokenNameForSpeech(tokenSymbol)),
                 count: multiBuy.count,
-                wallet: rename,
-                walletNames: multiBuy.walletNames,
+                wallet: markSpeechSlot(rename),
+                walletNames: (multiBuy.walletNames || []).map(markSpeechSlot),
                 chain: resolveWalletSpeakAs(chain),
                 windowSec: multiBuyConfig.windowSec
             });

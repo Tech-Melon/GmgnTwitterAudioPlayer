@@ -63,6 +63,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             signal: ctrl.signal
         }).finally(() => clearTimeout(timer));
     };
+    const markSpeechSlot = (value) => (typeof GmgnTtsLang !== 'undefined' ? GmgnTtsLang.markSlot(value) : String(value == null ? '' : value));
     // 试听与实际播报一致：含韩文/日文时按语种分段换音色后拼接
     const fetchTTS = async (body) => {
         const lang = typeof GmgnTtsLang !== 'undefined' ? GmgnTtsLang : null;
@@ -994,7 +995,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
                                 showToast('音频文件丢失，降级试听 TTS');
                                 needsTTS = els.enableTTSToggle.checked;
                                 if (needsTTS) {
-                                    ttsText = `${remark || twitterId} 发推啦`;
+                                    ttsText = `${markSpeechSlot(remark || twitterId)} 发推啦`;
                                     audioSrc = null;
                                 } else {
                                     audioSrc = chrome.runtime.getURL('sounds/default.MP3');
@@ -1006,7 +1007,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
                             if (genericSounds.includes(audioId)) {
                                 if (els.enableTTSToggle.checked) {
                                     needsTTS = true;
-                                    ttsText = `${remark || twitterId} 发推啦`;
+                                    ttsText = `${markSpeechSlot(remark || twitterId)} 发推啦`;
                                     audioSrc = null;
                                 } else {
                                     audioSrc = chrome.runtime.getURL(`sounds/${audioId}`);
