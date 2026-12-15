@@ -1597,11 +1597,32 @@ function getTtsRuntimeConfig(source) {
     };
 }
 
+const TtsLang = typeof GmgnTtsLang !== 'undefined' ? GmgnTtsLang : null;
+
+async function fetchRemoteTtsBlob(text, voice, rate, pitch) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    try {
+        const res = await fetch(`${CF_TTS_API}/tts`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text, voice, rate, pitch }),
+            signal: controller.signal
+        });
+        if (!res.ok) throw new Error(`CF Worker 返回错误: ${res.status}`);
+        return await res.blob();
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
+
 async function loadTtsAudioBlob(text, source = 'twitter') {
     const textChunk = String(text || '').trim();
     if (!textChunk) throw new Error('empty_tts_text');
     const { voice, rate, pitch } = getTtsRuntimeConfig(source);
-    const cacheKey = `${textChunk}_${voice}_${rate}_${pitch}`;
+    // 含韩文/日文时按语种分段换微软对应音色；纯中英文保持原单次请求与原缓存键
+    const langSplit = !!(TtsLang && TtsLang.needsLanguageSplit(textChunk, voice));
+    const cacheKey = `${textChunk}_${voice}_${rate}_${pitch}${langSplit ? '_lang1' : ''}`;
     const cached = await idb.get(cacheKey);
     if (cached) return { blob: cached, cacheHit: true, sharedRequest: false };
 
@@ -1609,22 +1630,16 @@ async function loadTtsAudioBlob(text, source = 'twitter') {
     const sharedRequest = !!request;
     if (!request) {
         request = (async () => {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 5000);
-            try {
-                const res = await fetch(`${CF_TTS_API}/tts`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: textChunk, voice, rate, pitch }),
-                    signal: controller.signal
-                });
-                if (!res.ok) throw new Error(`CF Worker 返回错误: ${res.status}`);
-                const blob = await res.blob();
-                await idb.set(cacheKey, blob);
-                return blob;
-            } finally {
-                clearTimeout(timeoutId);
-            }
+            const blob = langSplit
+                ? await TtsLang.synthesize(
+                    textChunk,
+                    voice,
+                    (partText, partVoice) => fetchRemoteTtsBlob(partText, partVoice, rate, pitch),
+                    (blobs) => stitchTtsBlobs(blobs)
+                )
+                : await fetchRemoteTtsBlob(textChunk, voice, rate, pitch);
+            await idb.set(cacheKey, blob);
+            return blob;
         })();
         ttsBlobRequests.set(cacheKey, request);
     }

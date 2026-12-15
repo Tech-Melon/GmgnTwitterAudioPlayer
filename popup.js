@@ -53,7 +53,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
     );
 
-    const fetchTTS = (body) => {
+    const fetchTTSOnce = (body) => {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 8000);
         return fetch(CF_TTS_API, {
@@ -62,6 +62,19 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             body: JSON.stringify(body),
             signal: ctrl.signal
         }).finally(() => clearTimeout(timer));
+    };
+    // 试听与实际播报一致：含韩文/日文时按语种分段换音色后拼接
+    const fetchTTS = async (body) => {
+        const lang = typeof GmgnTtsLang !== 'undefined' ? GmgnTtsLang : null;
+        if (!lang || !lang.needsLanguageSplit(body.text, body.voice)) return fetchTTSOnce(body);
+        const synthOne = async (text, voice) => {
+            const res = await fetchTTSOnce({ ...body, text, voice });
+            if (!res.ok) throw new Error(`TTS ${res.status}`);
+            return res.blob();
+        };
+        const stitch = typeof GmgnTtsSeam !== 'undefined' ? (blobs) => GmgnTtsSeam.stitchBlobs(blobs) : null;
+        const blob = await lang.synthesize(body.text, body.voice, synthOne, stitch);
+        return new Response(blob, { status: 200, headers: { 'Content-Type': blob.type || 'audio/mpeg' } });
     };
 
     let sharedAudioCtx = null;
