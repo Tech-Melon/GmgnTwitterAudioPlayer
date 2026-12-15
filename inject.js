@@ -289,6 +289,49 @@
         return null;
     }
 
+    const FRAME_CHANNEL_PREFIX = '{"channel":"';
+
+    /**
+     * GMGN rrs_ws 帧固定以 {"channel":"xxx" 开头（实测 100%）。
+     * 命中前缀时 O(1) 读出频道名，避免对 ~100KB 的 gmgn_go_hot_searches_update 帧做全文 includes。
+     * 返回 null 表示非标准格式，调用方回退到全文匹配。
+     */
+    function readFrameChannel(raw) {
+        if (raw.charCodeAt(0) !== 123 || !raw.startsWith(FRAME_CHANNEL_PREFIX)) return null;
+        const end = raw.indexOf('"', FRAME_CHANNEL_PREFIX.length);
+        if (end === -1 || end - FRAME_CHANNEL_PREFIX.length > 96) return null;
+        return raw.slice(FRAME_CHANNEL_PREFIX.length, end);
+    }
+
+    // 同一条推文 GMGN 会连推两帧（精简帧 + 带 si/su/sc 的补全帧，间隔 ~2-700ms，事件 UUID i 相同）。
+    // Tab 内按 i 去重，补全帧不再进入 content / 协调链。
+    const TWITTER_SEEN_TTL_MS = 2 * 60 * 1000;
+    const TWITTER_SEEN_MAX = 1000;
+    const recentTwitterKeys = new Map();
+
+    function readTwitterItemKey(item) {
+        if (!item || typeof item !== 'object') return '';
+        const api = window.GmgnTwitterEvent;
+        if (api && typeof api.readStableId === 'function') return api.readStableId(item);
+        const value = item.i || item.ti || item.id;
+        return value === undefined || value === null ? '' : String(value);
+    }
+
+    function claimTwitterItem(item, now) {
+        const key = readTwitterItemKey(item);
+        if (!key) return true;
+        const seenAt = recentTwitterKeys.get(key);
+        if (seenAt !== undefined && now - seenAt < TWITTER_SEEN_TTL_MS) return false;
+        recentTwitterKeys.set(key, now);
+        if (recentTwitterKeys.size > TWITTER_SEEN_MAX) {
+            for (const [oldKey, ts] of recentTwitterKeys) {
+                if (recentTwitterKeys.size <= TWITTER_SEEN_MAX && now - ts < TWITTER_SEEN_TTL_MS) break;
+                recentTwitterKeys.delete(oldKey);
+            }
+        }
+        return true;
+    }
+
     function looksLikeWalletTrade(raw) {
         // 快速路径：未出现 buy/sell 字面量则无需 JSON.parse
         return raw.indexOf('"s":"buy"') !== -1
@@ -333,17 +376,27 @@
         ws.addEventListener('message', function (event) {
             if (window.__GMGN_AUDIO_INJECT_GENERATION !== injectionGeneration) return;
             const wssReceivedAt = Date.now();
+            const raw = event.data;
+            if (typeof raw !== 'string') return;
+            // 前缀命中时只看频道名；否则（非标准帧）回退全文匹配
+            const frameChannel = readFrameChannel(raw);
+            const isTwitter = frameChannel !== null
+                ? frameChannel === 'twitter_user_monitor_basic'
+                : raw.includes('twitter_user_monitor_basic');
+            const isWallet = frameChannel !== null
+                ? frameChannel === 'following_wallet_activity'
+                : raw.includes('following_wallet_activity');
             // 健康记录须先于任何开关过滤：即便播报被关闭也要维持保活监测
-            if (typeof event.data === 'string') {
-                if (!ws.__gmgnKeepaliveEligible && (
-                    event.data.indexOf('"channel":"pong"') !== -1
-                    || event.data.indexOf('twitter_user_monitor_basic') !== -1
-                    || event.data.indexOf('following_wallet_activity') !== -1
-                )) {
-                    markSocketKeepaliveEligible(ws);
-                }
-                if (ws.__gmgnKeepaliveEligible) wsHealth.lastFrameAt = wssReceivedAt;
+            if (!ws.__gmgnKeepaliveEligible && (
+                isTwitter
+                || isWallet
+                || (frameChannel !== null
+                    ? frameChannel === 'pong'
+                    : raw.indexOf('"channel":"pong"') !== -1)
+            )) {
+                markSocketKeepaliveEligible(ws);
             }
+            if (ws.__gmgnKeepaliveEligible) wsHealth.lastFrameAt = wssReceivedAt;
             if (!window.__GMGN_AUDIO_ENABLED) return;
             if (window.__GMGN_ENABLE_GMGN === false) return;
 
@@ -355,16 +408,13 @@
                 && filter.roleKnown === true
                 && filter.isProcessor !== true) return;
 
-            if (typeof event.data !== 'string') return;
-            const isTwitter = event.data.includes('twitter_user_monitor_basic');
-            const isWallet = event.data.includes('following_wallet_activity');
             if (!isTwitter && !isWallet) return;
             if (isTwitter && !window.__GMGN_ENABLE_TWITTER) return;
             if (isWallet && !window.__GMGN_ENABLE_WALLET) return;
-            if (isWallet && !looksLikeWalletTrade(event.data)) return;
+            if (isWallet && !looksLikeWalletTrade(raw)) return;
 
             try {
-                let payloadStr = event.data.replace(/^\d+/, '');
+                let payloadStr = frameChannel !== null ? raw : raw.replace(/^\d+/, '');
                 if (!payloadStr) return;
                 let parsed = JSON.parse(payloadStr);
 
@@ -375,8 +425,11 @@
                     if (!window.__GMGN_ENABLE_TWITTER) return;
 
                     const triggersMap = new Map();
-                    parsed.data.forEach((tweetData) => {
-                        if (!tweetData) return;
+                    const freshItems = parsed.data.filter((tweetData) => (
+                        tweetData && claimTwitterItem(tweetData, wssReceivedAt)
+                    ));
+                    if (freshItems.length === 0) return;
+                    freshItems.forEach((tweetData) => {
                         const actionType = tweetData.tw || 'unknown';
                         if (tweetData.u && tweetData.u.s) {
                             const twitterId = window.GmgnTwitterEvent
@@ -402,8 +455,8 @@
                             detail: {
                                 triggers: triggersArray,
                                 eventId: window.GmgnTwitterEvent
-                                    ? window.GmgnTwitterEvent.buildEventId(parsed.data)
-                                    : `twitter_${hashWsPayload(JSON.stringify(parsed.data))}`,
+                                    ? window.GmgnTwitterEvent.buildEventId(freshItems)
+                                    : `twitter_${hashWsPayload(JSON.stringify(freshItems))}`,
                                 semanticKey: window.GmgnTwitterEvent
                                     ? window.GmgnTwitterEvent.buildSemanticKey(triggersArray)
                                     : `twitter_semantic_${hashWsPayload(JSON.stringify(triggersArray))}`

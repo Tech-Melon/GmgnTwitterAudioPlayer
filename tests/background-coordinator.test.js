@@ -149,6 +149,8 @@ test('background accepts completion that arrives before processor acknowledgemen
     assert.equal(duplicate.duplicate, true);
     assert.equal(processCount, 1);
 
+    // 热路径持久化走 150ms 防抖
+    await new Promise((resolve) => setTimeout(resolve, 200));
     const snapshot = harness.sessionState.gmgnEventCoordinatorState;
     assert.deepEqual(snapshot.pending, []);
     assert.equal(snapshot.seen[0][0], 'twitter_race');
@@ -247,7 +249,7 @@ test('a busy processor is not replaced when its ping takes longer than 500ms', a
     assert.equal(harness.sessionState.gmgnEventCoordinatorState.processor.tabId, 21);
 });
 
-test('background ignores ingest from non-processor while a live processor exists', async () => {
+test('ingest from a just-demoted tab is forwarded to the live processor instead of dropped', async () => {
     const harness = createBackgroundHarness();
     const processor = { tab: { id: 71 }, documentId: 'doc-71' };
     const follower = { tab: { id: 72 }, documentId: 'doc-72' };
@@ -255,12 +257,14 @@ test('background ignores ingest from non-processor while a live processor exists
     await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: true }, follower);
 
     let processDeliveries = 0;
-    harness.setTabsSendHandler((_tabId, message, callback) => {
+    const deliveredTo = [];
+    harness.setTabsSendHandler((tabId, message, callback) => {
         if (message.type === 'GMGN_PROCESSOR_PING' || message.type === 'GMGN_PROCESSOR_ROLE') {
             callback({ ok: true });
             return;
         }
         processDeliveries += 1;
+        deliveredTo.push(tabId);
         callback({ ok: true, disposition: 'pending', runtimeState: {} });
     });
 
@@ -277,12 +281,23 @@ test('background ignores ingest from non-processor while a live processor exists
         payload: { item: { h: '0x71', s: 'buy', cnt: 'processed' } }
     }, processor);
 
+    // 同一事件再由旧 Tab 报一次：按 eventId 去重，不再派发
+    const followerDuplicate = await harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'wallet',
+        eventId: 'wallet_from_follower',
+        payload: { item: { h: '0x72', s: 'buy', cnt: 'processed' } }
+    }, follower);
+
     assert.equal(fromFollower.ok, true);
-    assert.equal(fromFollower.ignored, true);
     assert.equal(fromFollower.not_processor, true);
+    assert.equal(fromFollower.isProcessor, false);
+    assert.equal(fromFollower.forwarded, true);
+    assert.equal(followerDuplicate.duplicate, true);
     assert.equal(fromProcessor.ok, true);
     assert.equal(fromProcessor.not_processor, undefined);
-    assert.equal(processDeliveries, 1);
+    assert.deepEqual(deliveredTo, [71, 71]);
+    assert.equal(processDeliveries, 2);
     assert.equal(harness.sessionState.gmgnEventCoordinatorState.processor.tabId, 71);
 });
 
@@ -513,4 +528,85 @@ test('current processor yields when it becomes ineligible', async () => {
     assert.equal(yielded.ok, true);
     assert.equal(yielded.isProcessor, false);
     assert.equal(harness.sessionState.gmgnEventCoordinatorState.processor, null);
+});
+
+test('processor handover does not replay events already dispatched to offscreen', async () => {
+    const harness = createBackgroundHarness();
+    const oldTab = { tab: { id: 501 }, documentId: 'doc-501' };
+    const newTab = { tab: { id: 502 }, documentId: 'doc-502' };
+
+    const deliveries = [];
+    harness.setTabsSendHandler((tabId, message, callback) => {
+        if (message.type === 'GMGN_PROCESSOR_PING' || message.type === 'GMGN_PROCESSOR_ROLE') {
+            callback({ ok: true });
+            return;
+        }
+        deliveries.push({ tabId, eventId: message.eventId, replayed: message.replayed === true });
+        callback({ ok: true, disposition: 'pending', runtimeState: {} });
+    });
+
+    const registered = await harness.dispatch({
+        type: 'GMGN_REGISTER_MONITOR', visible: true, preferProcessor: true
+    }, oldTab);
+    const oldEpoch = registered.processor.epoch;
+    const ingest = (eventId) => harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'wallet',
+        eventId,
+        payload: { item: { h: eventId, s: 'buy', cnt: 'processed' } }
+    }, oldTab);
+    await ingest('wallet_playing');
+    await ingest('wallet_queued');
+
+    // 旧 Processor 已把 wallet_playing 送入 Offscreen（正在播）
+    const play = await harness.dispatch({
+        type: 'OFFSCREEN_PLAY', channel: 'tts', items: [], processorEpoch: oldEpoch,
+        eventIds: ['wallet_playing']
+    }, oldTab);
+    assert.equal(play.ok, true);
+
+    // 用户切到另一个 Tab：前台接管
+    const takeover = await harness.dispatch({
+        type: 'GMGN_REGISTER_MONITOR', visible: true, preferProcessor: true
+    }, newTab);
+    assert.equal(takeover.isProcessor, true);
+
+    // 只重放尚未开播的 wallet_queued，正在播的 wallet_playing 不再给新 Tab
+    assert.deepEqual(deliveries.filter((d) => d.tabId === 502), [
+        { tabId: 502, eventId: 'wallet_queued', replayed: true }
+    ]);
+
+    // 旧 Tab 可以播完自己已开播事件的后续分段，但不能开新事件
+    const continued = await harness.dispatch({
+        type: 'OFFSCREEN_PLAY', channel: 'tts', items: [], processorEpoch: null,
+        eventIds: ['wallet_playing']
+    }, oldTab);
+    const rejected = await harness.dispatch({
+        type: 'OFFSCREEN_PLAY', channel: 'tts', items: [], processorEpoch: null,
+        eventIds: ['wallet_queued']
+    }, oldTab);
+    assert.equal(continued.ok, true);
+    assert.equal(rejected.error, 'stale_processor');
+
+    // 旧 Tab 播完后的完成回报被接收
+    const completed = await harness.dispatch({
+        type: 'GMGN_EVENT_COMPLETE', eventIds: ['wallet_playing', 'wallet_queued'], processorEpoch: null
+    }, oldTab);
+    assert.equal(completed.ok, true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const snapshot = harness.sessionState.gmgnEventCoordinatorState;
+    assert.deepEqual(snapshot.seen.map(([id]) => id), ['wallet_playing']);
+    assert.deepEqual(snapshot.pending.map(([id]) => id), ['wallet_queued']);
+});
+
+test('playback retry clears dispatch mark so the event can be replayed again', () => {
+    const coordinator = new EventCoordinator();
+    coordinator.markPending('e1', 'wallet', { item: {} });
+    coordinator.markDispatched(['e1'], 1, 'doc-1');
+    // 处理响应晚于 OFFSCREEN_PLAY 到达时，刷新 pending 不能丢开播登记
+    coordinator.markPending('e1', 'wallet', { item: {} });
+    assert.equal(coordinator.isDispatchedBy('e1', 1, 'doc-1'), true);
+    assert.equal(coordinator.isDispatchedBy('e1', 2, 'doc-2'), false);
+    coordinator.clearDispatched('e1');
+    assert.equal(coordinator.isDispatchedBy('e1', 1, 'doc-1'), false);
 });

@@ -427,14 +427,42 @@ async function routeMonitorEvent(msg, sender) {
     const source = softRegistration.record;
     const liveProcessor = hasLiveProcessor() ? eventCoordinator.processor : null;
     if (liveProcessor && !isSameMonitor(source, liveProcessor)) {
-        return {
+        // 只有「自认为是 Processor」的 Tab 才会上报（MAIN 层已丢弃其它 Tab），
+        // 因此这里只会出现在播放权刚切换的几十毫秒窗口：旧 Processor 还在报、新 Processor 的 inject 还没放行。
+        // 旧逻辑直接丢弃 → 两边都不处理 = 漏播；现改为按 eventId 去重后转交当前 Processor。
+        const notProcessor = {
             ok: true,
-            ignored: true,
             not_processor: true,
             isProcessor: false,
             processorTabId: liveProcessor.tabId,
             processorEpoch: liveProcessor.epoch
         };
+        if (!msg.eventId || (msg.kind !== 'twitter' && msg.kind !== 'wallet')
+            || !isActionableMonitorEvent(msg.kind, msg.payload)) {
+            return { ...notProcessor, ignored: true };
+        }
+        if (eventCoordinator.hasSeen(msg.eventId, msg.kind) || findTwitterSemanticDuplicate(msg)) {
+            return { ...notProcessor, duplicate: true };
+        }
+        eventCoordinator.markPending(msg.eventId, msg.kind, msg.payload);
+        rememberTwitterSemantic(msg);
+        persistCoordinator();
+        const response = await sendToMonitor(liveProcessor, {
+            type: 'GMGN_PROCESS_EVENT',
+            kind: msg.kind,
+            eventId: msg.eventId,
+            payload: msg.payload,
+            processorEpoch: liveProcessor.epoch,
+            runtimeState: eventCoordinator.runtimeState
+        });
+        if (response.ok) {
+            applyProcessorResponse(response, msg.eventId, msg.kind, msg.payload);
+        } else {
+            // 保留 pending：Processor 失联时会在故障转移中重放
+            console.warn('[GMGN 盯盘伴侣] 转交 Processor 失败:', response.error);
+        }
+        persistCoordinator();
+        return { ...notProcessor, forwarded: response.ok === true };
     }
 
     const registration = liveProcessor
@@ -483,8 +511,9 @@ async function routeMonitorEvent(msg, sender) {
     if (!eventCoordinator.isPending(msg.eventId, msg.kind)) {
         eventCoordinator.markPending(msg.eventId, msg.kind, msg.payload);
         rememberTwitterSemantic(msg);
-        // The pending record must exist before Content can emit an early completion.
-        await persistCoordinator(true);
+        // pending 记录已在内存中，Content 的提前完成回报可直接命中；
+        // 持久化只为 SW 重启兜底，走防抖，避免每个事件都同步写一次完整快照（高峰期串行链主要耗时）。
+        persistCoordinator();
     }
 
     const candidates = [];
@@ -529,7 +558,7 @@ async function routeMonitorEvent(msg, sender) {
         });
         if (response.ok) {
             applyProcessorResponse(response, msg.eventId, msg.kind, msg.payload);
-            await persistCoordinator(true);
+            persistCoordinator();
             return {
                 ok: true,
                 processorTabId: processor.tabId,
@@ -562,6 +591,8 @@ async function replayPendingEvents(processor, excludeEventId = null) {
     const pendingEvents = eventCoordinator.getPending();
     for (const pending of pendingEvents) {
         if (pending.eventId === excludeEventId) continue;
+        // 已送入 Offscreen 的事件无论哪个 Tab 是 Processor 都会播完，重放必然双播
+        if (pending.dispatchedBy) continue;
         const response = await sendToMonitor(processor, {
             type: 'GMGN_PROCESS_EVENT',
             kind: pending.kind,
@@ -920,15 +951,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 sender.documentId || null,
                 msg.processorEpoch
             );
-            if (!authorized) {
+            const requestedIds = Array.isArray(msg.eventIds) ? msg.eventIds : [];
+            // 旧 Processor 降级后仍可回报「它自己已送入 Offscreen」的事件
+            const completedIds = authorized
+                ? requestedIds
+                : requestedIds.filter((eventId) => sender.tab && eventCoordinator.isDispatchedBy(
+                    eventId,
+                    sender.tab.id,
+                    sender.documentId || null
+                ));
+            if (completedIds.length === 0) {
                 sendResponse({ ok: false, error: 'stale_processor' });
                 return;
             }
-            const completedIds = Array.isArray(msg.eventIds) ? msg.eventIds : [];
             eventCoordinator.complete(completedIds);
             completedIds.forEach((eventId) => playbackRetryCounts.delete(eventId));
-            if (msg.runtimeState) eventCoordinator.setRuntimeState(msg.runtimeState);
-            await persistCoordinator(true);
+            if (authorized && msg.runtimeState) eventCoordinator.setRuntimeState(msg.runtimeState);
+            persistCoordinator();
             sendResponse({ ok: true });
         }).catch((error) => {
             sendResponse({ ok: false, error: String(error && error.message ? error.message : error) });
@@ -960,6 +999,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                     console.warn('[GMGN 盯盘伴侣] 播放重试超过上限:', eventId, msg.error);
                     continue;
                 }
+                // 播放失败 = 并未真正播完，撤销已开播登记，允许重试与后续重放
+                eventCoordinator.clearDispatched(eventId);
                 const response = await sendToMonitor(processor, {
                     type: 'GMGN_PROCESS_EVENT',
                     kind: pending.kind,
@@ -986,14 +1027,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'OFFSCREEN_PLAY' || msg.type === 'OFFSCREEN_WARMUP' || msg.type === 'OFFSCREEN_STOP') {
         if (msg.type === 'OFFSCREEN_PLAY' && sender.tab) {
             coordinatorReady.then(() => {
-                const authorized = eventCoordinator.isProcessor(
+                const eventIds = Array.isArray(msg.eventIds) ? msg.eventIds.filter(Boolean) : [];
+                const documentId = sender.documentId || null;
+                const isCurrentProcessor = eventCoordinator.isProcessor(
                     sender.tab.id,
-                    sender.documentId || null,
+                    documentId,
                     msg.processorEpoch
                 );
-                if (!authorized) {
+                // 已降级的旧 Processor：仅允许把切换前已开播事件的后续分段播完，不允许开新事件
+                const continuesOwnDispatch = !isCurrentProcessor
+                    && eventIds.length > 0
+                    && eventIds.every((eventId) => eventCoordinator.isDispatchedBy(eventId, sender.tab.id, documentId));
+                if (!isCurrentProcessor && !continuesOwnDispatch) {
                     sendResponse({ ok: false, error: 'stale_processor' });
                     return;
+                }
+                // 登记已送入 Offscreen：之后切换播放 Tab 时这些事件不再重放给新 Processor
+                if (isCurrentProcessor && eventIds.length > 0) {
+                    eventCoordinator.markDispatched(eventIds, sender.tab.id, documentId);
+                    persistCoordinator();
                 }
                 relayToOffscreen({
                     type: 'OFFSCREEN_PLAY',

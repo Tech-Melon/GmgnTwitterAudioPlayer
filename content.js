@@ -274,7 +274,9 @@ function applyProcessorRole(isProcessor, epoch) {
     const prevEpoch = currentProcessorEpoch;
     const firstRole = processorRoleKnown !== true;
     processorRoleKnown = true;
+    const demoted = isLocalProcessor === true && !nextIsProcessor;
     isLocalProcessor = nextIsProcessor;
+    if (demoted) dropLocalPendingPlayback();
     if (isLocalProcessor) {
         if (Number.isFinite(Number(epoch))) currentProcessorEpoch = Number(epoch);
         staleProcessorStreak = 0;
@@ -286,6 +288,24 @@ function applyProcessorRole(isProcessor, epoch) {
             epoch: currentProcessorEpoch
         });
         syncInjectFilters();
+    }
+}
+
+/**
+ * 失去播放权：丢弃本地尚未送入 Offscreen 的排队项。
+ * 这些事件在协调器仍为 pending，会被重放给新 Processor；本地再播只会被拒或造成重复。
+ * 已送入 Offscreen 的当前播报不受影响（协调器按 dispatchedBy 允许其播完）。
+ */
+function dropLocalPendingPlayback() {
+    try {
+        TwitterBatch.lockedBatches = [];
+        TwitterBatch.clear();
+        WalletBatch.clear();
+        pendingWalletSellConfirms.forEach((record) => clearTimeout(record.timer));
+        pendingWalletSellConfirms.clear();
+        coordinatorScheduledEventIds.clear();
+    } catch (error) {
+        // 初始化完成前不会有排队项
     }
 }
 
@@ -450,19 +470,23 @@ function markCoordinatorEventScheduled(eventId) {
 function notifyCoordinatorComplete(eventIds) {
     const ids = (Array.isArray(eventIds) ? eventIds : [eventIds]).filter(Boolean);
     ids.forEach((eventId) => coordinatorScheduledEventIds.delete(eventId));
-    if (ids.length === 0 || !Number.isFinite(currentProcessorEpoch)) return;
+    if (ids.length === 0) return;
     if (!hasLiveExtensionContext()) return;
+    // 已被降级的旧 Processor 仍要回报「切换前已送入 Offscreen」的事件，协调器按 dispatchedBy 放行
+    const sentAsProcessor = isLocalProcessor && Number.isFinite(currentProcessorEpoch);
     try {
         chrome.runtime.sendMessage({
             type: 'GMGN_EVENT_COMPLETE',
             eventIds: ids,
-            processorEpoch: currentProcessorEpoch,
-            runtimeState: snapshotCoordinatorRuntimeState()
+            processorEpoch: sentAsProcessor ? currentProcessorEpoch : null,
+            runtimeState: sentAsProcessor ? snapshotCoordinatorRuntimeState() : undefined
         }, (response) => {
             if (chrome.runtime.lastError) {
                 reportExtensionMessageFailure('事件完成回报失败', chrome.runtime.lastError);
             } else if (response && response.ok === false) {
-                if (response.error === 'stale_processor') {
+                if (!sentAsProcessor) {
+                    debugLog('[GMGN 盯盘伴侣] 降级后完成回报未被接收:', response.error);
+                } else if (response.error === 'stale_processor') {
                     handleStaleProcessorSignal('event_complete');
                 } else {
                     reportExtensionMessageFailure('事件完成回报被拒绝', response.error);
@@ -1526,7 +1550,7 @@ function isTwitterEventAllowed(trigger) {
  * 立即播放本批中的专属铃（最新一条），不占用 TTS 调度锁
  * @returns {boolean} 是否实际触发了专属铃
  */
-function fireTwitterExclusiveIfAny(triggers, onComplete = null) {
+function fireTwitterExclusiveIfAny(triggers, onComplete = null, eventIds = null) {
     if (!Array.isArray(triggers) || triggers.length === 0) return false;
     let latestSrc = null;
 
@@ -1544,7 +1568,8 @@ function fireTwitterExclusiveIfAny(triggers, onComplete = null) {
 
     if (!latestSrc) return false;
     debugLog(`✅ [GMGN 盯盘伴侣 - 专属铃] ${String(latestSrc).split('/').pop()}`);
-    playExclusiveAudio(latestSrc, onComplete);
+    // 仅「只有专属铃」的事件才登记 eventIds：带 TTS 的事件以 TTS 段登记，避免切 Tab 时漏掉 TTS
+    playExclusiveAudio(latestSrc, onComplete, Array.isArray(eventIds) ? { eventIds } : {});
     return true;
 }
 
@@ -1962,7 +1987,11 @@ const DynamicPlaybackScheduler = {
         const exclusiveOnlyComplete = ttsTriggers.length === 0 && fingerprint
             ? () => notifyCoordinatorComplete([fingerprint])
             : null;
-        const exclusivePlayed = fireTwitterExclusiveIfAny(triggers, exclusiveOnlyComplete);
+        const exclusivePlayed = fireTwitterExclusiveIfAny(
+            triggers,
+            exclusiveOnlyComplete,
+            exclusiveOnlyComplete ? [fingerprint] : null
+        );
         if (ttsTriggers.length === 0) {
             if (exclusivePlayed) markCoordinatorEventScheduled(fingerprint);
             return;
@@ -2060,7 +2089,11 @@ const DynamicPlaybackScheduler = {
                 ? () => notifyCoordinatorComplete(coordinatorEventIds)
                 : null;
             // 批次出队时再补一次专属铃（截断放回的剩余账号）
-            const exclusivePlayed = fireTwitterExclusiveIfAny(batch.triggers, exclusiveOnlyComplete);
+            const exclusivePlayed = fireTwitterExclusiveIfAny(
+                batch.triggers,
+                exclusiveOnlyComplete,
+                exclusiveOnlyComplete ? coordinatorEventIds : null
+            );
             if (ttsTriggers.length === 0) {
                 if (!exclusivePlayed) notifyCoordinatorComplete(coordinatorEventIds);
                 this.releaseAndNext();
@@ -2238,6 +2271,8 @@ function requestOffscreenPlay(channel, items, volume, source = 'twitter', diagno
                     source,
                     segmentGapMs: playbackOptions.segmentGapMs,
                     traceId: diagnostic.traceId || '',
+                    // 协调器据此登记「已送入 Offscreen」，切换播放 Tab 时不再重放，避免双播
+                    eventIds: Array.isArray(diagnostic.eventIds) ? diagnostic.eventIds.filter(Boolean) : [],
                     diagnostic
                 },
                 (resp) => {
@@ -3011,7 +3046,7 @@ async function playNetworkTTS(textItems, source = 'twitter', onComplete = null, 
         }
         console.warn("⚠️ [GMGN 盯盘伴侣 - TTS] 推特播报失败，降级到默认提示音:", error && (error.message || error));
         const fallbackAudio = configCache.defaultAudio || 'sounds/default.MP3';
-        playChannelAudio(chrome.runtime.getURL(fallbackAudio), 'tts', source, null, onComplete);
+        playChannelAudio(chrome.runtime.getURL(fallbackAudio), 'tts', source, null, onComplete, traceContext);
     };
 
     async function toSeamlessBlobs(blobs) {
@@ -3212,7 +3247,7 @@ async function playNetworkTTS(textItems, source = 'twitter', onComplete = null, 
  * 按通道播放文件音频
  * @param {'exclusive'|'tts'} channel
  */
-function playChannelAudio(src, channel = 'tts', source = 'twitter', ttsFallbackText = null, onComplete = null) {
+function playChannelAudio(src, channel = 'tts', source = 'twitter', ttsFallbackText = null, onComplete = null, diagnostic = {}) {
     if (!src) {
         if (onComplete) onComplete();
         return;
@@ -3228,7 +3263,7 @@ function playChannelAudio(src, channel = 'tts', source = 'twitter', ttsFallbackT
 
     // 🌙 后台：直接 Offscreen
     if (OFFSCREEN_AUDIO_ONLY || isPageBackgrounded()) {
-        playViaOffscreen(offChannel, finalUrl, targetVolume, onComplete, source);
+        playViaOffscreen(offChannel, finalUrl, targetVolume, onComplete, source, diagnostic);
         return;
     }
 
@@ -3308,8 +3343,8 @@ function playChannelAudio(src, channel = 'tts', source = 'twitter', ttsFallbackT
 }
 
 /** 专属铃通道：不驱动 TTS 调度器 onComplete */
-function playExclusiveAudio(src, onComplete = null) {
-    playChannelAudio(src, 'exclusive', 'twitter', null, onComplete);
+function playExclusiveAudio(src, onComplete = null, diagnostic = {}) {
+    playChannelAudio(src, 'exclusive', 'twitter', null, onComplete, diagnostic);
 }
 
 /** 兼容旧调用：默认走 TTS 通道（default ding / 降级音） */
@@ -3399,14 +3434,14 @@ function playTwitterDirectly(triggers, fingerprints) {
         if (ttsNames.length > 3) {
             const overloadText = `${ttsLabels.join('、')}一起发推啦`;
             debugLog(`🚨 [GMGN 盯盘伴侣] 推特 TTS 超载 (${ttsNames.length} 人)，概括播报: "${overloadText}"`);
-            playNetworkTTS(overloadText, 'twitter', onComplete);
+            playNetworkTTS(overloadText, 'twitter', onComplete, { eventIds: coordinatorEventIds });
             return;
         }
 
         if (ttsNames.length > 0) {
             const mergedNames = ttsLabels.join('、');
             debugLog(`✅ [GMGN 盯盘伴侣 - 已播报] 推特 TTS: "${mergedNames} 发推啦"`);
-            playNetworkTTS(`${mergedNames} 发推啦`, 'twitter', onComplete);
+            playNetworkTTS(`${mergedNames} 发推啦`, 'twitter', onComplete, { eventIds: coordinatorEventIds });
             return;
         }
 
@@ -3417,7 +3452,8 @@ function playTwitterDirectly(triggers, fingerprints) {
                 'tts',
                 'twitter',
                 null,
-                onComplete
+                onComplete,
+                { eventIds: coordinatorEventIds }
             );
             return;
         }
@@ -3510,7 +3546,7 @@ function playShortBeep(source = 'wallet', eventId = null) {
     markCoordinatorEventScheduled(eventId);
     playViaOffscreen('exclusive', [{ kind: 'beep' }], volume, () => {
         notifyCoordinatorComplete([eventId]);
-    }, source);
+    }, source, eventId ? { eventIds: [eventId] } : {});
 }
 
 function logWalletSkip(reason, item, details = {}) {
@@ -3695,6 +3731,61 @@ function playWalletDirectly(list) {
     playNetworkTTS(summaryText, 'wallet', onComplete, walletDiagnostic);
 }
 
+/**
+ * 上报协调器前的无状态过滤（与 Processor 端过滤规则一致，只依赖本条消息与配置）。
+ * 有状态的冷却 / 交易腿去重 / 多钱包同买计数仍在 Processor 端处理。
+ * @returns {{reason: string, details: object} | null}
+ */
+function getWalletPreSubmitSkip(item) {
+    if (!configCache.isMasterEnabled || !configCache.enableWallet) {
+        return { reason: '钱包播报开关已关闭', details: {} };
+    }
+    if (!item.m || !item.bs) return null; // 交给 Processor 记录畸形消息诊断
+    const wf = configCache.walletFilters;
+    const blockedSymbols = wf && Array.isArray(wf.blockedTokenSymbols) ? wf.blockedTokenSymbols : null;
+    if (isWalletTokenBlocked(item, blockedSymbols)) {
+        return { reason: '代币名屏蔽', details: { tokenSymbol: item.bs } };
+    }
+    const dict = configCache.walletDictionary;
+    if (dict) {
+        const walletInfo = dict[String(item.m).toLowerCase()];
+        if (!walletInfo || !walletInfo.rename || String(walletInfo.rename).trim() === '') {
+            return { reason: '钱包不在监控字典中', details: { maker: String(item.m).toLowerCase() } };
+        }
+    }
+    if (!wf) return null;
+    const amountUSD = parseFloat(item.cu) || parseFloat(item.au) || 0;
+    if (amountUSD < wf.minAmount) {
+        return { reason: '金额低于下限', details: { amountUSD, limit: wf.minAmount } };
+    }
+    if (wf.maxAmount > 0 && amountUSD > wf.maxAmount) {
+        return { reason: '金额高于上限', details: { amountUSD, limit: wf.maxAmount } };
+    }
+    if (item.s === 'buy' && wf.buy === false && !normalizeMultiBuyConfig(wf.multiBuy).enabled) {
+        return { reason: '买入播报已关闭', details: {} };
+    }
+    if (item.s === 'sell' && wf.sellReduce === false && wf.sellClear === false) {
+        return { reason: '减仓和清仓播报均已关闭', details: {} };
+    }
+    const marketCapK = (parseFloat(item.pu) || 0) * (parseFloat(item.bts) || 0) / 1000;
+    if (wf.minMcap > 0 && marketCapK < wf.minMcap) {
+        return { reason: '市值低于下限', details: { marketCapK, limit: wf.minMcap } };
+    }
+    if (wf.maxMcap > 0 && marketCapK > wf.maxMcap) {
+        return { reason: '市值高于上限', details: { marketCapK, limit: wf.maxMcap } };
+    }
+    if (item.bct) {
+        const tokenAgeMin = (item.ts - item.bct) / 60;
+        if (wf.minAge > 0 && tokenAgeMin < wf.minAge) {
+            return { reason: '代币年龄低于下限', details: { tokenAgeMin, limit: wf.minAge } };
+        }
+        if (wf.maxAge > 0 && tokenAgeMin > wf.maxAge) {
+            return { reason: '代币年龄高于上限', details: { tokenAgeMin, limit: wf.maxAge } };
+        }
+    }
+    return null;
+}
+
 async function handleWalletMsg(e) {
     const envelope = normalizeWalletEnvelope(e && e.detail);
     const item = envelope.item;
@@ -3707,6 +3798,12 @@ async function handleWalletMsg(e) {
         if (!canSubmitMonitorEvents()) return;
         if (isCacheReady && !isWalletChainEnabled(item, configCache.walletFilters && configCache.walletFilters.walletChains, configCache.walletFilters && configCache.walletFilters.customChains)) {
             logWalletSkip('该链播报未启用', item, { chain: item.n || '' });
+            return;
+        }
+        // 无状态过滤前置：被过滤的事件不再占用 Background 串行协调链（高峰期主要排队来源）
+        const preSkip = isCacheReady ? getWalletPreSubmitSkip(item) : null;
+        if (preSkip) {
+            logWalletSkip(preSkip.reason, item, preSkip.details);
             return;
         }
         const eventId = buildWalletEventId(item);
