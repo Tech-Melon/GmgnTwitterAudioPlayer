@@ -22,10 +22,37 @@ class FakeWebSocket {
     }
 }
 
+// 每次 loadInject 新建类：inject 会包装 prototype，共用会导致重复包装
+function createFakeXhrClass() {
+    class FakeXMLHttpRequest {
+        constructor() {
+            this.listeners = {};
+            this.status = 0;
+            this.responseType = '';
+            this.responseText = '';
+        }
+
+        addEventListener(type, listener) {
+            const list = this.listeners[type] || (this.listeners[type] = []);
+            if (!list.includes(listener)) list.push(listener);
+        }
+
+        respond(status, text) {
+            this.status = status;
+            this.responseText = text;
+            (this.listeners.load || []).forEach((listener) => listener.call(this));
+        }
+    }
+    FakeXMLHttpRequest.prototype.open = function (method, url) { this.openedUrl = url; };
+    FakeXMLHttpRequest.prototype.send = function (body) { this.sentBody = body; };
+    return FakeXMLHttpRequest;
+}
+
 function loadInject() {
     const events = [];
     const context = {
         WebSocket: FakeWebSocket,
+        XMLHttpRequest: createFakeXhrClass(),
         CustomEvent: class {
             constructor(type, init) {
                 this.type = type;
@@ -33,6 +60,7 @@ function loadInject() {
             }
         },
         URL,
+        location: { href: 'https://gmgn.ai/monitor?chain=sol' },
         console: { log() {}, warn() {}, error() {} },
         addEventListener() {},
         dispatchEvent(event) {
@@ -46,8 +74,62 @@ function loadInject() {
         vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
     }
     const ws = new context.WebSocket('wss://ws.gmgn.ai/rrs_ws?device_id=x');
-    return { ws, events };
+    return { ws, events, context };
 }
+
+test('remark sniffer forwards GMGN remark traffic and ignores other XHR', () => {
+    const { events, context } = loadInject();
+    const body = JSON.stringify({ code: 0, data: { remarks: [{ handle: 'aa_afeng', platform: 0, remark: '阿峰' }] } });
+    const remarkXhr = new context.XMLHttpRequest();
+    remarkXhr.open('GET', '/vas/api/v1/twitter/user/remark?device_id=x');
+    remarkXhr.send(null);
+    remarkXhr.respond(200, body);
+
+    const walletEdit = new context.XMLHttpRequest();
+    walletEdit.open('POST', 'https://gmgn.ai/api/v1/remark_wallet_v2?x=1');
+    walletEdit.send('{"chain":"sol","remark_addresses":[["A","n",""]]}');
+    walletEdit.respond(200, '{"code":0}');
+
+    for (const url of ['/api/v1/follow/follow_wallet_list', '/api/v1/show_remark_tokens/sol', '/gmgn-go-follow/api/v1/remark/list']) {
+        const other = new context.XMLHttpRequest();
+        other.open('POST', url);
+        other.send('{}');
+        other.respond(200, '{"code":0}');
+        assert.equal(other.listeners.load, undefined, `${url} gets no listener`);
+    }
+
+    const traffic = events.filter((event) => event.type === 'GMGN_REMARKS_TRAFFIC');
+    assert.equal(traffic.length, 2);
+    assert.equal(traffic[0].detail.response, body);
+    assert.equal(traffic[1].detail.requestBody, '{"chain":"sol","remark_addresses":[["A","n",""]]}');
+});
+
+test('inject endpoint whitelist matches lib/gmgn-remarks.js', () => {
+    const { context } = loadInject();
+    const { isRemarkApiUrl } = require('../lib/gmgn-remarks.js');
+    const urls = [
+        '/vas/api/v1/twitter/user/remark?a=1', '/vas/api/v1/twitter/user/remark/operate',
+        '/vas/api/v1/twitter/user/remark/import', '/api/v1/remark_wallets_multi_chain',
+        '/api/v1/remark_wallet_v2', '/api/v1/batch_remark_wallets', '/api/v1/delete_all_remark_wallets/sol',
+        '/api/v1/show_remark_tokens/sol', '/api/v1/remark_tokens', '/gmgn-go-follow/api/v1/remark/update'
+    ];
+    for (const url of urls) {
+        const xhr = new context.XMLHttpRequest();
+        xhr.open('GET', url);
+        xhr.send(null);
+        assert.equal(!!xhr.listeners.load, isRemarkApiUrl(url), url);
+    }
+});
+
+test('wallet frames keep the GMGN maker nickname (nm)', () => {
+    const { ws, events } = loadInject();
+    ws.emit(JSON.stringify({
+        channel: 'following_wallet_activity',
+        data: [{ s: 'buy', n: 'sol', m: 'Maker1', bs: 'TOKEN', h: '0xabc', cnt: 'processed', cu: '12', nm: 'OTTA' }]
+    }));
+    const wallet = events.filter((event) => event.type === 'GMGN_WALLET_MSG');
+    assert.equal(wallet[0].detail.item.nm, 'OTTA');
+});
 
 function tweetFrame(item) {
     return JSON.stringify({ channel: 'twitter_user_monitor_basic', data: [item] });

@@ -98,3 +98,28 @@ test('unmapped account uses display name for TTS', () => {
     assert.equal(decision.playTts, true);
     assert.equal(decision.speakerName, 'Random');
 });
+test('GMGN remark beats display name but plugin remark still wins', () => {
+    const lookups = [];
+    const resolveExternalRemark = (handle) => {
+        lookups.push(handle);
+        return { aa_afeng: '阿峰', binancezh: 'GMGN 币安' }[handle] || '';
+    };
+    const unmapped = classifyTwitterTrigger(
+        { id: '@AA_AFeng', name: '阿峰_Afeng' },
+        { mappings: {}, playDefaultUnmapped: true, resolveExternalRemark }
+    );
+    assert.equal(unmapped.speakerName, '阿峰');
+    assert.equal(lookups[0], 'aa_afeng');
+
+    const pluginRemark = classifyTwitterTrigger(
+        { id: 'binancezh', name: 'Binance' },
+        { mappings: { binancezh: genericRule }, playMappedGeneric: true, resolveExternalRemark }
+    );
+    assert.equal(pluginRemark.speakerName, '币安官推');
+
+    const noRemark = classifyTwitterTrigger(
+        { id: 'randomuser', name: 'Random' },
+        { mappings: {}, playDefaultUnmapped: true, resolveExternalRemark }
+    );
+    assert.equal(noRemark.speakerName, 'Random');
+});

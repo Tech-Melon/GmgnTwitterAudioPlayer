@@ -1163,9 +1163,12 @@ function syncInjectFilters() {
     const dict = configCache.walletDictionary && typeof configCache.walletDictionary === 'object'
         ? configCache.walletDictionary
         : {};
-    const walletAddrs = Object.keys(dict)
-        .map((addr) => String(addr || '').trim().toLowerCase())
-        .filter(Boolean);
+    // GMGN 页面以 GMGN 关注列表为准（WS 只推关注钱包），不再按插件钱包字典过滤
+    const walletAddrs = isGmgnRemarkEnabled()
+        ? []
+        : Object.keys(dict)
+            .map((addr) => String(addr || '').trim().toLowerCase())
+            .filter(Boolean);
     const wf = configCache.walletFilters || {};
     const walletChains = Array.isArray(wf.walletChains) ? wf.walletChains : null;
     const blockedTokens = Array.isArray(wf.blockedTokenSymbols) ? wf.blockedTokenSymbols : [];
@@ -1477,6 +1480,140 @@ function allowUnmappedTwitterDefault(trigger) {
     if (getPagePlatform() !== 'okx') return true;
     return !!(trigger && trigger.okxFollowed === true);
 }
+// ════════════════════════════════════════════════════════════
+// 📝 GMGN 备注表（仅 GMGN 页面）：推特备注 + 钱包备注
+// inject.js 被动嗅探 GMGN 自己的备注接口 → GMGN_REMARKS_TRAFFIC → 这里解析并合并进内存表，
+// 有变化才防抖写入 chrome.storage.local；播报时只做内存 O(1) 查表。
+// Debot / OKX 页面不启用，沿用插件原有备注 / 钱包字典逻辑。
+// ════════════════════════════════════════════════════════════
+const GmgnRemarksApi = typeof GmgnRemarks !== 'undefined' ? GmgnRemarks : null;
+const GMGN_REMARK_STORAGE_KEY = GmgnRemarksApi ? GmgnRemarksApi.STORAGE_KEY : 'gmgnRemarkCache';
+const GMGN_REMARK_SAVE_DELAY_MS = 2000;
+const gmgnRemarkState = {
+    cache: GmgnRemarksApi ? GmgnRemarksApi.createEmptyCache() : { twitter: {}, wallet: {} },
+    loaded: false,
+    pendingUpdates: [],   // storage 读完之前到达的更新
+    unsavedUpdates: [],   // 已生效但尚未落盘的更新（其他 Tab 写入时在其结果上重放，避免互相覆盖）
+    saveTimer: null
+};
+
+/** 只依赖函数声明与全局，避免在上方代码中调用时触发 const 暂时性死区 */
+function isGmgnRemarkEnabled() {
+    return typeof GmgnRemarks !== 'undefined' && getPagePlatform() === 'gmgn';
+}
+
+function scheduleGmgnRemarkSave() {
+    if (gmgnRemarkState.saveTimer) return;
+    gmgnRemarkState.saveTimer = setTimeout(() => {
+        gmgnRemarkState.saveTimer = null;
+        gmgnRemarkState.unsavedUpdates = [];
+        if (!hasLiveExtensionContext()) return;
+        const cache = gmgnRemarkState.cache;
+        try {
+            chrome.storage.local.set({
+                [GMGN_REMARK_STORAGE_KEY]: { twitter: cache.twitter, wallet: cache.wallet, updatedAt: Date.now() }
+            }, () => { void chrome.runtime.lastError; });
+            debugLog(`📝 [GMGN 盯盘伴侣] GMGN 备注表已保存: 推特 ${Object.keys(cache.twitter).length} / 钱包 ${Object.keys(cache.wallet).length}`);
+        } catch (error) {
+            // 扩展重载导致上下文失效时忽略，下次页面加载会重新同步
+        }
+    }, GMGN_REMARK_SAVE_DELAY_MS);
+}
+
+function applyGmgnRemarkUpdate(update) {
+    if (!update) return;
+    if (!gmgnRemarkState.loaded) {
+        gmgnRemarkState.pendingUpdates.push(update);
+        return;
+    }
+    if (GmgnRemarksApi.applyRemarkUpdate(gmgnRemarkState.cache, update)) {
+        gmgnRemarkState.unsavedUpdates.push(update);
+        scheduleGmgnRemarkSave();
+    }
+}
+
+/** 其他 Tab（或本 Tab）写入后：以最新存储为基准，重放本 Tab 尚未落盘的更新 */
+function onGmgnRemarkStorageChanged(newValue) {
+    if (!isGmgnRemarkEnabled() || !gmgnRemarkState.loaded) return;
+    const cache = GmgnRemarksApi.normalizeCache(newValue);
+    gmgnRemarkState.unsavedUpdates.forEach((update) => {
+        GmgnRemarksApi.applyRemarkUpdate(cache, update);
+    });
+    gmgnRemarkState.cache = cache;
+}
+
+/** storage 读完（或读失败）后启用内存表，并补上期间到达的更新 */
+function finishGmgnRemarkLoad(cache, changedByColdStart) {
+    let changed = changedByColdStart === true;
+    gmgnRemarkState.cache = cache;
+    gmgnRemarkState.loaded = true;
+    gmgnRemarkState.pendingUpdates.splice(0).forEach((update) => {
+        if (GmgnRemarksApi.applyRemarkUpdate(cache, update)) {
+            gmgnRemarkState.unsavedUpdates.push(update);
+            changed = true;
+        }
+    });
+    if (changed) scheduleGmgnRemarkSave();
+}
+
+function initGmgnRemarkCache() {
+    if (!isGmgnRemarkEnabled()) return;
+    // inject.js 只转发命中备注接口的原始请求/响应（页面加载 + 用户编辑时才有），解析在这里做
+    window.addEventListener('GMGN_REMARKS_TRAFFIC', (e) => {
+        const update = GmgnRemarksApi.interpretRemarkTraffic(e && e.detail);
+        if (update) {
+            debugLog(`📝 [GMGN 盯盘伴侣] GMGN 备注更新: ${update.kind}/${update.mode}`,
+                update.entries ? Object.keys(update.entries).length : 0);
+        }
+        applyGmgnRemarkUpdate(update);
+    });
+    try {
+        chrome.storage.local.get([GMGN_REMARK_STORAGE_KEY], (result) => {
+            // 读取失败也要启用内存表，否则后续更新会一直堆在 pendingUpdates 里
+            const stored = chrome.runtime.lastError ? null : (result && result[GMGN_REMARK_STORAGE_KEY]);
+            const cache = GmgnRemarksApi.normalizeCache(stored);
+            let changed = false;
+            // 首次使用（插件表为空）时，用 GMGN 页面自己的 localStorage 缓存兜底（最多 100 条）
+            if (Object.keys(cache.twitter).length === 0) {
+                let pageStorage = null;
+                try { pageStorage = window.localStorage; } catch (error) { pageStorage = null; }
+                changed = GmgnRemarksApi.applyRemarkUpdate(cache, GmgnRemarksApi.readPageTwitterRemarkCache(pageStorage));
+            }
+            finishGmgnRemarkLoad(cache, changed);
+        });
+    } catch (error) {
+        finishGmgnRemarkLoad(GmgnRemarksApi.createEmptyCache(), false);
+    }
+}
+
+/** GMGN 推特备注（handle 小写）；非 GMGN 页面恒为空 */
+function lookupGmgnTwitterRemark(handle) {
+    if (!isGmgnRemarkEnabled()) return '';
+    return gmgnRemarkState.cache.twitter[handle] || '';
+}
+
+/**
+ * 钱包播报名：
+ * - GMGN 页面：GMGN 备注 > GMGN 实名推特昵称（WS nm）> 地址前 4 位，不依赖插件钱包字典
+ * - Debot / OKX：沿用插件钱包字典 rename，不在字典内返回空串（跳过播报）
+ */
+function resolveWalletSpeakerName(item, maker) {
+    if (isGmgnRemarkEnabled()) {
+        const entry = gmgnRemarkState.cache.wallet[maker];
+        return GmgnRemarksApi.resolveWalletName({
+            remark: entry && entry.n,
+            nickname: item && item.nm,
+            address: item && item.m
+        });
+    }
+    const dict = configCache.walletDictionary;
+    const walletInfo = dict ? dict[maker] : null;
+    if (!walletInfo || !walletInfo.rename) return '';
+    return String(walletInfo.rename).trim();
+}
+
+initGmgnRemarkCache();
+
 function classifyTwitterPlay(trigger) {
     if (TwitterPlayPriority) {
         return TwitterPlayPriority.classifyTwitterTrigger(trigger, {
@@ -1484,6 +1621,7 @@ function classifyTwitterPlay(trigger) {
             customAudios: configCache.customAudios || {},
             playMappedGeneric: configCache.playMappedGeneric,
             playDefaultUnmapped: allowUnmappedTwitterDefault(trigger),
+            resolveExternalRemark: isGmgnRemarkEnabled() ? lookupGmgnTwitterRemark : null,
             resolveBuiltinSrc: (audioId) => chrome.runtime.getURL(`sounds/${audioId}`)
         });
     }
@@ -1526,11 +1664,14 @@ function resolveExclusiveAudioSrc(mappedAudioId) {
 
 function getTwitterSpeakerName(trigger, rule) {
     if (TwitterPlayPriority) {
-        return TwitterPlayPriority.getTwitterSpeakerName(trigger, rule);
+        const handle = TwitterPlayPriority.normalizeTwitterId(trigger && trigger.id);
+        return TwitterPlayPriority.getTwitterSpeakerName(trigger, rule, '', lookupGmgnTwitterRemark(handle));
     }
-    const twitterId = (trigger && trigger.id ? String(trigger.id) : '').trim().toLowerCase();
+    const twitterId = (trigger && trigger.id ? String(trigger.id) : '').trim().replace(/^@+/, '').toLowerCase();
     const displayName = (trigger && trigger.name) ? trigger.name : twitterId;
     if (typeof rule === 'object' && rule !== null && rule.remark) return rule.remark;
+    const gmgnRemark = lookupGmgnTwitterRemark(twitterId);
+    if (gmgnRemark) return gmgnRemark;
     return displayName || twitterId;
 }
 
@@ -2990,6 +3131,9 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
             configCache.walletDictionary = changes.walletDictionary.newValue;
             syncInjectFilters();
         }
+        if (changes[GMGN_REMARK_STORAGE_KEY]) {
+            onGmgnRemarkStorageChanged(changes[GMGN_REMARK_STORAGE_KEY].newValue);
+        }
         if (changes.customAudios) {
             const oldAudios = configCache.customAudios;
             for (const key in oldAudios) {
@@ -3776,7 +3920,7 @@ function getWalletPreSubmitSkip(item) {
         return { reason: '代币名屏蔽', details: { tokenSymbol: item.bs } };
     }
     const dict = configCache.walletDictionary;
-    if (dict) {
+    if (dict && !isGmgnRemarkEnabled()) {
         const walletInfo = dict[String(item.m).toLowerCase()];
         if (!walletInfo || !walletInfo.rename || String(walletInfo.rename).trim() === '') {
             return { reason: '钱包不在监控字典中', details: { maker: String(item.m).toLowerCase() } };
@@ -3967,17 +4111,15 @@ async function handleWalletMsg(e) {
         }
     }
 
-    if (!configCache.walletDictionary) {
+    if (!isGmgnRemarkEnabled() && !configCache.walletDictionary) {
         logWalletSkip('钱包字典尚未加载', item);
         return;
     }
-    const walletInfo = configCache.walletDictionary[maker];
-    if (!walletInfo || !walletInfo.rename || walletInfo.rename.trim() === "") {
-        logWalletSkip('钱包不在监控字典中', item, { maker });
+    const rename = resolveWalletSpeakerName(item, maker);
+    if (!rename) {
+        logWalletSkip(isGmgnRemarkEnabled() ? '无法确定钱包播报名' : '钱包不在监控字典中', item, { maker });
         return;
     }
-    
-    let rename = walletInfo.rename.trim();
     const chain = normalizeWalletChain(item.n);
     const txHash = item.h;
     const txStateKey = buildWalletTransactionKey(item);

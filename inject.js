@@ -491,4 +491,74 @@
             window.WebSocket[k] = OriginalWebSocket[k];
         } catch (e) { /* ignore */ }
     });
+
+    // ════════════════════════════════════════════════════════
+    // 📝 GMGN 备注被动嗅探（推特备注 / 钱包备注）
+    // 只旁听 GMGN 页面自己发出的备注接口（页面加载 + 用户编辑时才会有），
+    // 插件不额外发请求、不轮询。open 阶段仅一次 indexOf 粗筛，
+    // 命中备注接口才挂 load 监听，把原始请求/响应交给 content.js
+    // （lib/gmgn-remarks.js 在 content 世界解析并落表；同一文件无法同时注入两个世界）。
+    // ════════════════════════════════════════════════════════
+    const REMARK_API_PATH_RE = /^\/(?:vas\/api\/v1\/twitter\/user\/remark(?:\/operate|\/import)?|api\/v1\/(?:remark_wallets_multi_chain|remark_wallet_v2|batch_remark_wallets|delete_all_remark_wallets\/[^/?#]+))\/?$/;
+
+    function isRemarkApiUrl(url) {
+        const text = String(url == null ? '' : url);
+        if (text.indexOf('remark') === -1) return false;
+        let path = text.split(/[?#]/)[0];
+        try {
+            path = new URL(text, location.href).pathname;
+        } catch (e) { /* 相对路径解析失败时用截断后的原文 */ }
+        return REMARK_API_PATH_RE.test(path);
+    }
+
+    (function installRemarkSniffer() {
+        const Xhr = window.XMLHttpRequest;
+        if (typeof Xhr !== 'function' || !Xhr.prototype) return;
+        const proto = Xhr.prototype;
+        // 幂等：重复注入时始终包装原生方法，避免层层嵌套
+        if (!window.__GMGN_ORIGINAL_XHR) {
+            window.__GMGN_ORIGINAL_XHR = { open: proto.open, send: proto.send };
+        }
+        const originalXhr = window.__GMGN_ORIGINAL_XHR;
+
+        function onRemarkXhrLoad() {
+            const meta = this.__gmgnRemarkMeta;
+            this.__gmgnRemarkMeta = null;
+            if (!meta || this.status < 200 || this.status >= 300) return;
+            if (window.__GMGN_AUDIO_INJECT_GENERATION !== injectionGeneration) return;
+            let response = null;
+            try {
+                if (this.responseType === 'json') response = this.response;
+                else if (!this.responseType || this.responseType === 'text') response = this.responseText;
+            } catch (e) {
+                return;
+            }
+            if (response === null || response === undefined || response === '') return;
+            debugLog('📝 [GMGN 盯盘伴侣 - Inject] 捕获 GMGN 备注接口:', meta.url.split('?')[0]);
+            window.dispatchEvent(new CustomEvent('GMGN_REMARKS_TRAFFIC', {
+                detail: { url: meta.url, requestBody: meta.requestBody, response }
+            }));
+        }
+
+        proto.open = function (method, url) {
+            try {
+                this.__gmgnRemarkMeta = isRemarkApiUrl(url)
+                    ? { url: String(url), requestBody: null }
+                    : null;
+            } catch (e) {
+                this.__gmgnRemarkMeta = null;
+            }
+            return originalXhr.open.apply(this, arguments);
+        };
+        proto.send = function (body) {
+            const meta = this.__gmgnRemarkMeta;
+            if (meta) {
+                meta.requestBody = typeof body === 'string' ? body : null;
+                try {
+                    this.addEventListener('load', onRemarkXhrLoad);
+                } catch (e) { /* 嗅探失败不影响页面请求 */ }
+            }
+            return originalXhr.send.apply(this, arguments);
+        };
+    })();
 })();
