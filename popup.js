@@ -198,6 +198,8 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         playDefaultToggle: document.getElementById('playDefaultToggle'), // 名单外账号提醒
         enableTTSToggle: document.getElementById('enableTTSToggle'), // AI 念名
         playMappedGenericToggle: document.getElementById('playMappedGenericToggle'), // 名单内无专属铃
+        gmgnTwitterRemarkToggle: document.getElementById('gmgnTwitterRemarkToggle'), // GMGN 推特备注（默认开）
+        gmgnWalletRemarkToggle: document.getElementById('gmgnWalletRemarkToggle'), // GMGN 钱包关注列表+备注（默认关）
         updateNoticeModal: document.getElementById('updateNoticeModal'),
         updateNoticeTitle: document.getElementById('updateNoticeTitle'),
         updateNoticeSub: document.getElementById('updateNoticeSub'),
@@ -655,7 +657,8 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped',
             'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts',
             'walletFilters', 'walletDictionary', 'blockedWsChannels', 'updateNotice',
-            'lastAcknowledgedVersion', 'lastChangelogTabVersion', 'debugLoggingEnabled'
+            'lastAcknowledgedVersion', 'lastChangelogTabVersion', 'debugLoggingEnabled',
+            'gmgnTwitterRemark', 'gmgnWalletRemark'
         ], (result) => {
             const mappings = result.twitterAudioMappings || {};
             const customAudios = result.customAudios || {};
@@ -697,6 +700,13 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             els.enableTTSToggle.checked = result.enableTTS !== false;
             if (els.playMappedGenericToggle) {
                 els.playMappedGenericToggle.checked = result.playMappedGeneric !== false;
+            }
+            // 与 content.js 缺省一致：推特默认开、钱包默认关
+            if (els.gmgnTwitterRemarkToggle) {
+                els.gmgnTwitterRemarkToggle.checked = result.gmgnTwitterRemark !== false;
+            }
+            if (els.gmgnWalletRemarkToggle) {
+                els.gmgnWalletRemarkToggle.checked = result.gmgnWalletRemark === true;
             }
 
             if (els.appVersionLabel) els.appVersionLabel.textContent = `v${APP_VERSION}`;
@@ -1546,6 +1556,20 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         els.playMappedGenericToggle.addEventListener('change', (e) => {
             chrome.storage.local.set({ playMappedGeneric: e.target.checked === true }, () => {
                 showToast(e.target.checked ? '已开启：名单账号(无专属铃)也播报' : '已关闭：名单账号(无专属铃)静音');
+            });
+        });
+    }
+    if (els.gmgnTwitterRemarkToggle) {
+        els.gmgnTwitterRemarkToggle.addEventListener('change', (e) => {
+            chrome.storage.local.set({ gmgnTwitterRemark: e.target.checked === true }, () => {
+                showToast(e.target.checked ? '已开启：GMGN 推特念 GMGN 备注' : '已关闭：GMGN 推特念推特昵称');
+            });
+        });
+    }
+    if (els.gmgnWalletRemarkToggle) {
+        els.gmgnWalletRemarkToggle.addEventListener('change', (e) => {
+            chrome.storage.local.set({ gmgnWalletRemark: e.target.checked === true }, () => {
+                showToast(e.target.checked ? '已开启：GMGN 关注钱包都播，念 GMGN 备注' : '已关闭：只播钱包字典里的地址');
             });
         });
     }

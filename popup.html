@@ -951,6 +951,16 @@
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="setting-row">
+                    <div class="setting-row-text">
+                        <p class="setting-row-title">念 GMGN 上的备注名</p>
+                        <p class="setting-row-hint">仅 GMGN 页面。插件里写过备注的账号仍念插件备注</p>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="gmgnTwitterRemarkToggle" checked>
+                        <span class="slider"></span>
+                    </label>
+                </div>
             </div>
         </div>
 
@@ -1018,6 +1028,16 @@
     <div id="tab-wallet" class="tab-content">
         <div class="card">
             <h4>💰 钱包监控设置</h4>
+            <div class="setting-row" style="margin-bottom: 12px;">
+                <div class="setting-row-text">
+                    <p class="setting-row-title">GMGN 直接用关注列表和备注</p>
+                    <p class="setting-row-hint">开：GMGN 关注的钱包都播，念 GMGN 备注（无备注念实名昵称或地址前 4 位），不用导入。关：只播下方钱包字典里的地址。仅影响 GMGN 页面</p>
+                </div>
+                <label class="switch">
+                    <input type="checkbox" id="gmgnWalletRemarkToggle">
+                    <span class="slider"></span>
+                </label>
+            </div>
             <div class="wallet-chain-selector" aria-label="钱包播报链">
                 <div class="wallet-chain-selector-header">
                     <div class="wallet-chain-selector-title">
