@@ -532,6 +532,31 @@
         #wsBlockDetails > summary::marker,
         #walletExportDetails > summary::marker { content: ''; }
 
+        /* 推特高级：默认收起的低频选项 */
+        #twitterAdvancedDetails {
+            margin-top: 12px;
+            padding-top: 8px;
+            border-top: 1px dashed #e5e5ea;
+        }
+        #twitterAdvancedDetails > summary {
+            list-style: none;
+            cursor: pointer;
+            user-select: none;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 12px;
+            color: var(--text-sec);
+        }
+        #twitterAdvancedDetails > summary::-webkit-details-marker { display: none; }
+        #twitterAdvancedDetails > summary::marker { content: ''; }
+        #twitterAdvancedDetails .adv-chevron { font-size: 11px; transition: transform 0.15s; }
+        #twitterAdvancedDetails[open] .adv-chevron { transform: rotate(90deg); }
+        #twitterAdvancedDetails[open] > summary { margin-bottom: 8px; }
+        @media (prefers-color-scheme: dark) {
+            #twitterAdvancedDetails { border-color: #3a3a3c; }
+        }
+
         /* 钱包导出：浅边框收纳条，可识别但不抢主按钮 */
         #walletExportDetails {
             margin-top: 8px;
@@ -951,17 +976,24 @@
                         <span class="slider"></span>
                     </label>
                 </div>
+            </div>
+            <!-- 高级：默认收起，GMGN 专属选项 -->
+            <details id="twitterAdvancedDetails">
+                <summary>
+                    <span>高级</span>
+                    <span class="adv-chevron">▸</span>
+                </summary>
                 <div class="setting-row">
                     <div class="setting-row-text">
                         <p class="setting-row-title">念 GMGN 上的备注名</p>
-                        <p class="setting-row-hint">仅 GMGN 页面。插件里写过备注的账号仍念插件备注</p>
+                        <p class="setting-row-hint">仅 GMGN 页面，默认关闭。开启后念名用 GMGN 备注，插件里写过备注的账号仍念插件备注</p>
                     </div>
                     <label class="switch">
-                        <input type="checkbox" id="gmgnTwitterRemarkToggle" checked>
+                        <input type="checkbox" id="gmgnTwitterRemarkToggle">
                         <span class="slider"></span>
                     </label>
                 </div>
-            </div>
+            </details>
         </div>
 
         <div class="card">

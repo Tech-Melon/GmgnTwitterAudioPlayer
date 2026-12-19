@@ -198,7 +198,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         playDefaultToggle: document.getElementById('playDefaultToggle'), // 名单外账号提醒
         enableTTSToggle: document.getElementById('enableTTSToggle'), // AI 念名
         playMappedGenericToggle: document.getElementById('playMappedGenericToggle'), // 名单内无专属铃
-        gmgnTwitterRemarkToggle: document.getElementById('gmgnTwitterRemarkToggle'), // GMGN 推特备注（默认开）
+        gmgnTwitterRemarkToggle: document.getElementById('gmgnTwitterRemarkToggle'), // GMGN 推特备注（默认关，收在高级里）
         gmgnWalletRemarkToggle: document.getElementById('gmgnWalletRemarkToggle'), // GMGN 钱包关注列表+备注（默认关）
         updateNoticeModal: document.getElementById('updateNoticeModal'),
         updateNoticeTitle: document.getElementById('updateNoticeTitle'),
@@ -701,9 +701,9 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             if (els.playMappedGenericToggle) {
                 els.playMappedGenericToggle.checked = result.playMappedGeneric !== false;
             }
-            // 与 content.js 缺省一致：推特默认开、钱包默认关
+            // 与 content.js 缺省一致：推特、钱包都默认关
             if (els.gmgnTwitterRemarkToggle) {
-                els.gmgnTwitterRemarkToggle.checked = result.gmgnTwitterRemark !== false;
+                els.gmgnTwitterRemarkToggle.checked = result.gmgnTwitterRemark === true;
             }
             if (els.gmgnWalletRemarkToggle) {
                 els.gmgnWalletRemarkToggle.checked = result.gmgnWalletRemark === true;

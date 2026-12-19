@@ -9,15 +9,15 @@ let configCache = {
     playMappedGeneric: true,
     enableTTS: true,
     debugLoggingEnabled: false,
-    // GMGN 专属：推特念 GMGN 备注（默认开）；钱包改用 GMGN 关注列表 + GMGN 备注（默认关，关时沿用插件钱包字典）
-    gmgnTwitterRemark: true,
+    // GMGN 专属：推特念 GMGN 备注（默认关）；钱包改用 GMGN 关注列表 + GMGN 备注（默认关，关时沿用插件钱包字典）
+    gmgnTwitterRemark: false,
     gmgnWalletRemark: false
 };
 
-/** 从 storage 结果读取 GMGN 备注开关（缺省：推特开、钱包关） */
+/** 从 storage 结果读取 GMGN 备注开关（缺省：两个都关，沿用插件名单 / 钱包字典） */
 function applyGmgnRemarkToggles(result) {
     if (!result) return;
-    if ('gmgnTwitterRemark' in result) configCache.gmgnTwitterRemark = result.gmgnTwitterRemark !== false;
+    if ('gmgnTwitterRemark' in result) configCache.gmgnTwitterRemark = result.gmgnTwitterRemark === true;
     if ('gmgnWalletRemark' in result) configCache.gmgnWalletRemark = result.gmgnWalletRemark === true;
 }
 let isCacheReady = false;
@@ -1517,9 +1517,9 @@ function isGmgnRemarkEnabled() {
     return typeof GmgnRemarks !== 'undefined' && getPagePlatform() === 'gmgn';
 }
 
-/** 推特念名使用 GMGN 备注（默认开） */
+/** 推特念名使用 GMGN 备注（默认关；关时与 Debot/OKX 一样只用插件备注） */
 function isGmgnTwitterRemarkOn() {
-    return isGmgnRemarkEnabled() && configCache.gmgnTwitterRemark !== false;
+    return isGmgnRemarkEnabled() && configCache.gmgnTwitterRemark === true;
 }
 
 /** 钱包改用 GMGN 关注列表 + GMGN 备注（默认关；关时 GMGN 与 Debot/OKX 一样走插件钱包字典） */
@@ -3162,7 +3162,7 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
             onGmgnRemarkStorageChanged(changes[GMGN_REMARK_STORAGE_KEY].newValue);
         }
         if ('gmgnTwitterRemark' in changes) {
-            configCache.gmgnTwitterRemark = changes.gmgnTwitterRemark.newValue !== false;
+            configCache.gmgnTwitterRemark = changes.gmgnTwitterRemark.newValue === true;
         }
         if ('gmgnWalletRemark' in changes) {
             configCache.gmgnWalletRemark = changes.gmgnWalletRemark.newValue === true;
