@@ -662,7 +662,8 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             'walletFilters', 'walletDictionary', 'blockedWsChannels', 'updateNotice',
             'lastAcknowledgedVersion', 'lastChangelogTabVersion', 'debugLoggingEnabled',
             'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', 'gmgnRemarkCache',
-            'debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups', 'siteWalletCache'
+            'debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups', 'siteWalletCache',
+            'debotTwitterRemark'
         ], (result) => {
             const mappings = result.twitterAudioMappings || {};
             const customAudios = result.customAudios || {};
@@ -709,6 +710,8 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             if (els.gmgnTwitterRemarkToggle) {
                 els.gmgnTwitterRemarkToggle.checked = result.gmgnTwitterRemark === true;
             }
+            const debotTwitterRemarkToggle = document.getElementById('debotTwitterRemarkToggle');
+            if (debotTwitterRemarkToggle) debotTwitterRemarkToggle.checked = result.debotTwitterRemark === true;
             applySiteWalletState(result);
             showSiteWalletBlock(gmgnOn ? 'gmgn' : (debotOn ? 'debot' : (okxOn ? 'okx' : 'gmgn')));
 
@@ -1560,6 +1563,14 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         els.playMappedGenericToggle.addEventListener('change', (e) => {
             chrome.storage.local.set({ playMappedGeneric: e.target.checked === true }, () => {
                 showToast(e.target.checked ? '已开启：名单账号(无专属铃)也播报' : '已关闭：名单账号(无专属铃)静音');
+            });
+        });
+    }
+    const debotTwitterRemarkInput = document.getElementById('debotTwitterRemarkToggle');
+    if (debotTwitterRemarkInput) {
+        debotTwitterRemarkInput.addEventListener('change', (e) => {
+            chrome.storage.local.set({ debotTwitterRemark: e.target.checked === true }, () => {
+                showToast(e.target.checked ? '已开启：Debot 推特念 Debot 备注' : '已关闭：Debot 推特念推特昵称');
             });
         });
     }

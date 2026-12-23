@@ -19,7 +19,9 @@ let configCache = {
     debotWalletGroups: [],
     debotRespectSound: true,   // 遵守 Debot 上每个钱包的「声音」开关（默认遵守）
     okxWalletRemark: false,
-    okxWalletGroups: []
+    okxWalletGroups: [],
+    // Debot 推特念 Debot 备注（默认关，与 GMGN 推特备注同款）
+    debotTwitterRemark: false
 };
 
 /** 从 storage 结果读取 GMGN 备注开关（缺省：两个都关，沿用插件名单 / 钱包字典） */
@@ -36,12 +38,13 @@ function applyGmgnRemarkToggles(result) {
     }
     if ('debotRespectSound' in result) configCache.debotRespectSound = result.debotRespectSound !== false;
     if ('okxWalletRemark' in result) configCache.okxWalletRemark = result.okxWalletRemark === true;
+    if ('debotTwitterRemark' in result) configCache.debotTwitterRemark = result.debotTwitterRemark === true;
     if ('okxWalletGroups' in result) {
         configCache.okxWalletGroups = Array.isArray(result.okxWalletGroups) ? result.okxWalletGroups : [];
     }
 }
 
-const SITE_WALLET_CONFIG_KEYS = ['debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups'];
+const SITE_WALLET_CONFIG_KEYS = ['debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups', 'debotTwitterRemark'];
 let isCacheReady = false;
 let pendingWsMessages = [];
 let pendingWalletMessages = [];
@@ -1669,6 +1672,52 @@ function initGmgnRemarkCache() {
     }
 }
 
+/**
+ * Debot 推特备注：Debot 页面把 GET /api/user/twitter/remark 的结果 {handle小写: 备注}
+ * 写在页面 localStorage「twitter_remarks」（编辑后即时更新）；content 与页面共享 localStorage，直接读取。
+ * 仅在原始字符串变化时重新解析。
+ */
+const debotTwitterRemarkMemo = { raw: null, table: {} };
+function readDebotTwitterRemarks() {
+    let raw = null;
+    try { raw = window.localStorage.getItem('twitter_remarks'); } catch (error) { raw = null; }
+    if (raw === debotTwitterRemarkMemo.raw) return debotTwitterRemarkMemo.table;
+    let table = {};
+    try {
+        const parsed = raw ? JSON.parse(raw) : {};
+        if (parsed && typeof parsed === 'object') {
+            for (const [handle, value] of Object.entries(parsed)) {
+                const remark = String((value && typeof value === 'object' ? value.remark : value) || '').trim().slice(0, 64);
+                const key = String(handle || '').trim().replace(/^@+/, '').toLowerCase();
+                if (key && remark) table[key] = remark;
+            }
+        }
+    } catch (error) {
+        table = {};
+    }
+    debotTwitterRemarkMemo.raw = raw;
+    debotTwitterRemarkMemo.table = table;
+    return table;
+}
+
+/** 当前页面推特是否念网站备注：GMGN / Debot 各自开关，OKX 无推特备注 */
+function isSiteTwitterRemarkOn() {
+    const platform = getPagePlatform();
+    if (platform === 'gmgn') return isGmgnTwitterRemarkOn();
+    if (platform === 'debot') return configCache.debotTwitterRemark === true;
+    return false;
+}
+
+/** 网站推特备注（handle 小写）；开关关闭时恒为空 */
+function lookupSiteTwitterRemark(handle) {
+    const platform = getPagePlatform();
+    if (platform === 'debot') {
+        if (configCache.debotTwitterRemark !== true) return '';
+        return readDebotTwitterRemarks()[handle] || '';
+    }
+    return lookupGmgnTwitterRemark(handle);
+}
+
 /** GMGN 推特备注（handle 小写）；非 GMGN 页面或开关关闭时恒为空 */
 function lookupGmgnTwitterRemark(handle) {
     if (!isGmgnTwitterRemarkOn()) return '';
@@ -1836,7 +1885,7 @@ function classifyTwitterPlay(trigger) {
             customAudios: configCache.customAudios || {},
             playMappedGeneric: configCache.playMappedGeneric,
             playDefaultUnmapped: allowUnmappedTwitterDefault(trigger),
-            resolveExternalRemark: isGmgnTwitterRemarkOn() ? lookupGmgnTwitterRemark : null,
+            resolveExternalRemark: isSiteTwitterRemarkOn() ? lookupSiteTwitterRemark : null,
             resolveBuiltinSrc: (audioId) => chrome.runtime.getURL(`sounds/${audioId}`)
         });
     }
@@ -1880,12 +1929,12 @@ function resolveExclusiveAudioSrc(mappedAudioId) {
 function getTwitterSpeakerName(trigger, rule) {
     if (TwitterPlayPriority) {
         const handle = TwitterPlayPriority.normalizeTwitterId(trigger && trigger.id);
-        return TwitterPlayPriority.getTwitterSpeakerName(trigger, rule, '', lookupGmgnTwitterRemark(handle));
+        return TwitterPlayPriority.getTwitterSpeakerName(trigger, rule, '', lookupSiteTwitterRemark(handle));
     }
     const twitterId = (trigger && trigger.id ? String(trigger.id) : '').trim().replace(/^@+/, '').toLowerCase();
     const displayName = (trigger && trigger.name) ? trigger.name : twitterId;
     if (typeof rule === 'object' && rule !== null && rule.remark) return rule.remark;
-    const gmgnRemark = lookupGmgnTwitterRemark(twitterId);
+    const gmgnRemark = lookupSiteTwitterRemark(twitterId);
     if (gmgnRemark) return gmgnRemark;
     return displayName || twitterId;
 }

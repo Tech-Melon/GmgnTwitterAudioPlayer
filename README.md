@@ -108,6 +108,7 @@ node .\scripts\diagnostic-log-server.js
 ## 📋 更新日志
 
 ### 2026.12.23
+- **v1.29.0** — Debot 推特可念 Debot 上的备注名（推特监控 → 高级，默认关闭）
 - **v1.28.0** — Debot / OKX 钱包可直接用网站的关注列表、备注和分组播报；Debot 默认遵守每个钱包的声音开关（可关闭）
 - **v1.27.0** — GMGN 钱包可按 GMGN 分组播报：打开「GMGN 直接用关注列表和备注」后勾选分组，只播分组内的钱包
 
@@ -243,6 +244,13 @@ The offscreen permission is used solely to play local alert sounds and TTS for T
 
 ## 📝 详细商店发布文案 (Store Changelog)
 *(打包脚本 pack.py 会自动提取此段落并打印，方便直接复制到谷歌商店)*
+
+**v1.29.0**
+🐦 **Debot 推特也能念备注名**
+- 推特监控 →「高级」新增「念 Debot 上的备注名」，默认关闭
+- 开启后，在 Debot 上给推特账号写的备注会直接用来念名，例如给 0xTechMelon 备注「技术瓜」就念「技术瓜 发推啦」
+- 在 Debot 修改备注后立即生效，插件里写过备注的账号仍以插件备注为准
+- 仅影响 Debot 页面，GMGN、OKX 不变
 
 **v1.28.0**
 🌐 **Debot、OKX 也能直接用网站的钱包设置**
