@@ -661,7 +661,8 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts',
             'walletFilters', 'walletDictionary', 'blockedWsChannels', 'updateNotice',
             'lastAcknowledgedVersion', 'lastChangelogTabVersion', 'debugLoggingEnabled',
-            'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', 'gmgnRemarkCache'
+            'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', 'gmgnRemarkCache',
+            'debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups', 'siteWalletCache'
         ], (result) => {
             const mappings = result.twitterAudioMappings || {};
             const customAudios = result.customAudios || {};
@@ -708,13 +709,8 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             if (els.gmgnTwitterRemarkToggle) {
                 els.gmgnTwitterRemarkToggle.checked = result.gmgnTwitterRemark === true;
             }
-            if (els.gmgnWalletRemarkToggle) {
-                els.gmgnWalletRemarkToggle.checked = result.gmgnWalletRemark === true;
-            }
-            if (els.gmgnWalletGroupBlock) {
-                els.gmgnWalletGroupBlock.style.display = result.gmgnWalletRemark === true ? 'block' : 'none';
-            }
-            renderGmgnWalletGroups(result.gmgnRemarkCache, result.gmgnWalletGroups);
+            applySiteWalletState(result);
+            showSiteWalletBlock(gmgnOn ? 'gmgn' : (debotOn ? 'debot' : (okxOn ? 'okx' : 'gmgn')));
 
             if (els.appVersionLabel) els.appVersionLabel.textContent = `v${APP_VERSION}`;
 
@@ -1423,6 +1419,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         if (els.enableGmgnToggle) els.enableGmgnToggle.checked = gmgnOn;
         if (els.enableDebotToggle) els.enableDebotToggle.checked = debotOn;
         if (els.enableOkxToggle) els.enableOkxToggle.checked = okxOn;
+        showSiteWalletBlock(platform);
         chrome.storage.local.set({ enableGmgn: gmgnOn, enableDebot: debotOn, enableOkx: okxOn }, () => {
             if (chrome.runtime.lastError) {
                 showToast('设置保存失败，请重试');
@@ -1573,46 +1570,109 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             });
         });
     }
-    if (els.gmgnWalletRemarkToggle) {
-        els.gmgnWalletRemarkToggle.addEventListener('change', (e) => {
-            const on = e.target.checked === true;
-            if (els.gmgnWalletGroupBlock) els.gmgnWalletGroupBlock.style.display = on ? 'block' : 'none';
-            chrome.storage.local.set({ gmgnWalletRemark: on }, () => {
-                showToast(on ? '已开启：GMGN 关注钱包都播，念 GMGN 备注' : '已关闭：只播钱包字典里的地址');
-            });
+    // ════════════════════════════════════════════════════════
+    // 网站关注列表模式（GMGN / Debot / OKX 同款）：开关 + 分组勾选，只显示当前启用平台那块
+    // ════════════════════════════════════════════════════════
+    const SITE_WALLETS = [
+        {
+            platform: 'gmgn', label: 'GMGN', remarkKey: 'gmgnWalletRemark', groupsKey: 'gmgnWalletGroups',
+            cacheKey: 'gmgnRemarkCache', readGroups: (cache) => (cache && cache.groups) || {},
+            onText: '已开启：GMGN 关注钱包都播，念 GMGN 备注'
+        },
+        {
+            platform: 'debot', label: 'Debot', remarkKey: 'debotWalletRemark', groupsKey: 'debotWalletGroups',
+            cacheKey: 'siteWalletCache', readGroups: (cache) => (cache && cache.debot && cache.debot.groups) || {},
+            onText: '已开启：Debot 追踪钱包都播，念 Debot 备注'
+        },
+        {
+            platform: 'okx', label: 'OKX', remarkKey: 'okxWalletRemark', groupsKey: 'okxWalletGroups',
+            cacheKey: 'siteWalletCache', readGroups: (cache) => (cache && cache.okx && cache.okx.groups) || {},
+            readMembers: (cache) => (cache && cache.okx && cache.okx.members) || {},
+            onText: '已开启：OKX 关注地址都播，念 OKX 备注'
+        }
+    ];
+    const siteWalletEl = (platform, suffix) => document.getElementById(`${platform}${suffix}`);
+    const groupBadgeText = (picked) => (picked ? `已选 ${picked} 个` : '全部分组');
+
+    /** 只显示当前启用平台的那块（三平台互斥；都没开时显示 GMGN） */
+    function showSiteWalletBlock(platform) {
+        SITE_WALLETS.forEach((site) => {
+            const block = document.getElementById(`siteWallet_${site.platform}`);
+            if (block) block.style.display = site.platform === (platform || 'gmgn') ? 'block' : 'none';
         });
     }
 
-    /** GMGN 钱包分组勾选：分组数据由 GMGN 页面嗅探写入 gmgnRemarkCache.groups */
-    function renderGmgnWalletGroups(remarkCache, selectedIds) {
-        if (!els.gmgnWalletGroupList) return;
-        const groups = (remarkCache && remarkCache.groups) || {};
-        const selected = new Set(Array.isArray(selectedIds) ? selectedIds : []);
+    function renderSiteWalletGroups(site, cache, selectedIds) {
+        const list = siteWalletEl(site.platform, 'WalletGroupList');
+        if (!list) return;
+        const groups = site.readGroups(cache);
+        const members = site.readMembers ? site.readMembers(cache) : null;
+        const selected = new Set((Array.isArray(selectedIds) ? selectedIds : []).map(String));
         const rows = Object.entries(groups).sort(([, a], [, b]) => (
-            String(a.c).localeCompare(String(b.c)) || String(a.n).localeCompare(String(b.n))
+            String(a.c || '').localeCompare(String(b.c || '')) || String(a.n).localeCompare(String(b.n))
         ));
-        const multiChain = new Set(rows.map(([, g]) => g.c)).size > 1;
-        els.gmgnWalletGroupList.innerHTML = rows.length
-            ? rows.map(([id, g]) => `
+        const multiChain = new Set(rows.map(([, g]) => g.c || '')).size > 1;
+        list.innerHTML = rows.length
+            ? rows.map(([id, g]) => {
+                const name = multiChain && g.c ? `${String(g.c).toUpperCase()} · ${g.n}` : g.n;
+                const pending = members && !Array.isArray(members[id]);
+                return `
                 <label style="display: flex; align-items: center; gap: 4px; margin: 0; cursor: pointer;">
-                    <input type="checkbox" data-gmgn-group="${escapeHTML(id)}" ${selected.has(id) ? 'checked' : ''}>
-                    <span>${escapeHTML(multiChain ? `${String(g.c).toUpperCase()} · ${g.n}` : g.n)}</span>
-                    <span style="color: var(--text-sec); font-size: 11px;">${Number(g.k) || 0}</span>
-                </label>`).join('')
-            : '<span style="color: var(--text-sec);">还没有分组数据：打开一次 GMGN 页面后再点开插件</span>';
-        const picked = rows.filter(([id]) => selected.has(id)).length;
-        if (els.gmgnWalletGroupBadge) els.gmgnWalletGroupBadge.textContent = picked ? `已选 ${picked} 个` : '全部分组';
+                    <input type="checkbox" data-site-group="${escapeHTML(id)}" ${selected.has(id) ? 'checked' : ''}>
+                    <span>${escapeHTML(name)}</span>
+                    <span style="color: var(--text-sec); font-size: 11px;">${Number(g.k) || 0}${pending ? ' · 未同步' : ''}</span>
+                </label>`;
+            }).join('')
+            : `<span style="color: var(--text-sec);">还没有分组数据：打开一次 ${site.label} 监控页后再点开插件</span>`;
+        const badge = siteWalletEl(site.platform, 'WalletGroupBadge');
+        if (badge) badge.textContent = groupBadgeText(rows.filter(([id]) => selected.has(id)).length);
     }
 
-    if (els.gmgnWalletGroupList) {
-        els.gmgnWalletGroupList.addEventListener('change', (e) => {
-            if (!e.target || !e.target.dataset || !e.target.dataset.gmgnGroup) return;
-            const ids = Array.from(els.gmgnWalletGroupList.querySelectorAll('input[data-gmgn-group]:checked'))
-                .map((input) => input.dataset.gmgnGroup);
-            chrome.storage.local.set({ gmgnWalletGroups: ids }, () => {
-                const picked = ids.length;
-                if (els.gmgnWalletGroupBadge) els.gmgnWalletGroupBadge.textContent = picked ? `已选 ${picked} 个` : '全部分组';
-                showToast(picked ? `只播所选 ${picked} 个 GMGN 分组` : '已改为播全部关注钱包');
+    function applySiteWalletState(result) {
+        SITE_WALLETS.forEach((site) => {
+            const on = result[site.remarkKey] === true;
+            const toggle = siteWalletEl(site.platform, 'WalletRemarkToggle');
+            const block = siteWalletEl(site.platform, 'WalletGroupBlock');
+            if (toggle) toggle.checked = on;
+            if (block) block.style.display = on ? 'block' : 'none';
+            renderSiteWalletGroups(site, result[site.cacheKey], result[site.groupsKey]);
+        });
+        const respect = document.getElementById('debotRespectSoundToggle');
+        if (respect) respect.checked = result.debotRespectSound !== false;
+    }
+
+    SITE_WALLETS.forEach((site) => {
+        const toggle = siteWalletEl(site.platform, 'WalletRemarkToggle');
+        if (toggle) {
+            toggle.addEventListener('change', (e) => {
+                const on = e.target.checked === true;
+                const block = siteWalletEl(site.platform, 'WalletGroupBlock');
+                if (block) block.style.display = on ? 'block' : 'none';
+                chrome.storage.local.set({ [site.remarkKey]: on }, () => {
+                    showToast(on ? site.onText : '已关闭：只播钱包字典里的地址');
+                });
+            });
+        }
+        const list = siteWalletEl(site.platform, 'WalletGroupList');
+        if (list) {
+            list.addEventListener('change', (e) => {
+                if (!e.target || !e.target.dataset || !e.target.dataset.siteGroup) return;
+                const ids = Array.from(list.querySelectorAll('input[data-site-group]:checked'))
+                    .map((input) => input.dataset.siteGroup);
+                chrome.storage.local.set({ [site.groupsKey]: ids }, () => {
+                    const badge = siteWalletEl(site.platform, 'WalletGroupBadge');
+                    if (badge) badge.textContent = groupBadgeText(ids.length);
+                    showToast(ids.length ? `只播所选 ${ids.length} 个 ${site.label} 分组` : '已改为播全部关注钱包');
+                });
+            });
+        }
+    });
+    const debotRespectSoundToggle = document.getElementById('debotRespectSoundToggle');
+    if (debotRespectSoundToggle) {
+        debotRespectSoundToggle.addEventListener('change', (e) => {
+            const on = e.target.checked === true;
+            chrome.storage.local.set({ debotRespectSound: on }, () => {
+                showToast(on ? '已开启：遵守 Debot 每个钱包的声音开关' : '已关闭：Debot 关掉声音的钱包也播');
             });
         });
     }

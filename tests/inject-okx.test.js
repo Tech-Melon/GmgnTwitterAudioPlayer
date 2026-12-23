@@ -197,3 +197,23 @@ test('keepalive is inert when OKX platform is off', () => {
     window.dispatchEvent(new CustomEvent('GMGN_WS_KEEPALIVE'));
     assert.equal(ws.sent.length, 0);
 });
+
+test('okx fetch sniffer forwards group list and group members, ignores other address APIs', async () => {
+    const groupBody = { code: 0, data: [{ collectNum: 1, groupName: '默认', id: 1422081 }] };
+    const page = createPage({ followBody: groupBody });
+    page.window.location = { href: 'https://web3.okx.com/zh-hans/tracker/addresses' };
+    const traffic = [];
+    page.window.addEventListener('GMGN_SITE_WALLET_TRAFFIC', (e) => traffic.push(e.detail));
+    await page.window.fetch('/priapi/v1/dx/market/v2/address/collect/group/query?walletAddress=0x7d&t=1');
+    await page.window.fetch('/priapi/v1/dx/market/v2/address/search?pageNum=1&groupId=1422081&t=2');
+    await page.window.fetch('/priapi/v1/dx/market/v2/address/search?pageNum=1&t=3');
+    await page.window.fetch('/priapi/v1/dx/market/v2/address/emoji/query?t=4');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(traffic.length, 2);
+    assert.equal(traffic[0].platform, 'okx');
+    assert.match(traffic[0].url, /^https:\/\/web3\.okx\.com\/priapi\/v1\/dx\/market\/v2\/address\/collect\/group\/query/);
+    assert.match(traffic[1].url, /groupId=1422081/);
+    const site = require('../lib/site-wallet.js');
+    const update = site.interpretSiteWalletTraffic(traffic[0]);
+    assert.deepEqual(update.entries, { 1422081: { n: '默认', k: 1 } });
+});

@@ -210,6 +210,27 @@
         okxFollowed = new Set(handles);
         debugLog(`👥 [GMGN 盯盘伴侣 - OKX] 关注账号已同步 (${okxFollowed.size})`);
     }
+    // ── 📂 钱包分组被动嗅探：分组列表 + 按分组查看的关注地址（= 分组成员）────────
+    // 路径须与 lib/site-wallet.js isSiteWalletApiUrl('okx') 一致；原始响应交给 content.js 解析
+    const SITE_GROUP_PATH = '/priapi/v1/dx/market/v2/address/collect/group/query';
+    const SITE_SEARCH_PATH = '/priapi/v1/dx/market/v2/address/search';
+    function isSiteWalletUrl(url) {
+        const text = String(url == null ? '' : url);
+        if (text.indexOf('/address/') === -1) return false;
+        try {
+            const parsed = new URL(text, location.href);
+            if (parsed.pathname === SITE_GROUP_PATH) return true;
+            return parsed.pathname === SITE_SEARCH_PATH && !!parsed.searchParams.get('groupId');
+        } catch (error) {
+            return false;
+        }
+    }
+    function emitSiteWalletTraffic(url, response) {
+        if (!isCurrentGeneration() || !response) return;
+        window.dispatchEvent(new CustomEvent('GMGN_SITE_WALLET_TRAFFIC', {
+            detail: { platform: 'okx', url: new URL(String(url), location.href).href, response }
+        }));
+    }
     const originalFetch = window.fetch;
     if (typeof originalFetch === 'function' && !originalFetch.__gmgnOkxFetchHooked) {
         const hookedFetch = function (input) {
@@ -221,6 +242,11 @@
                     promise.then((response) => {
                         if (!response || !response.ok) return;
                         response.clone().json().then(updateFollowList).catch(() => { /* ignore */ });
+                    }).catch(() => { /* 页面自己处理请求失败 */ });
+                } else if (isSiteWalletUrl(url)) {
+                    promise.then((response) => {
+                        if (!response || !response.ok) return;
+                        response.clone().text().then((text) => emitSiteWalletTraffic(url, text)).catch(() => {});
                     }).catch(() => { /* 页面自己处理请求失败 */ });
                 }
             } catch (error) {

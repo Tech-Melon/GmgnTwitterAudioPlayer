@@ -297,4 +297,68 @@
         }
         window.WebSocket = HookedWebSocket;
     }
+
+    // ════════════════════════════════════════════════════════
+    // 📂 Debot 钱包分组被动嗅探：只旁听页面自己的分组列表 / 分组计数请求，
+    // 原始响应交给 content.js（lib/site-wallet.js）解析落表；插件不额外发请求
+    // 路径须与 lib/site-wallet.js isSiteWalletApiUrl('debot') 一致
+    // ════════════════════════════════════════════════════════
+    const SITE_WALLET_PATHS = new Set(['/api/wallet/group/list', '/api/wallet/track_and_remark/count']);
+    function isSiteWalletUrl(url) {
+        const text = String(url == null ? '' : url);
+        if (text.indexOf('/wallet/') === -1) return false;
+        try {
+            return SITE_WALLET_PATHS.has(new URL(text, location.href).pathname);
+        } catch (error) {
+            return SITE_WALLET_PATHS.has(text.split('?')[0]);
+        }
+    }
+    function emitSiteWalletTraffic(url, response) {
+        if (window.__DEBOT_AUDIO_INJECT_GENERATION !== injectionGeneration) return;
+        if (response === null || response === undefined || response === '') return;
+        window.dispatchEvent(new CustomEvent('GMGN_SITE_WALLET_TRAFFIC', {
+            detail: { platform: 'debot', url: String(url), response }
+        }));
+    }
+    (function installSiteWalletSniffer() {
+        const Xhr = window.XMLHttpRequest;
+        if (typeof Xhr === 'function' && Xhr.prototype && !window.__DEBOT_ORIGINAL_XHR_OPEN) {
+            const originalOpen = Xhr.prototype.open;
+            window.__DEBOT_ORIGINAL_XHR_OPEN = originalOpen;
+            Xhr.prototype.open = function (method, url) {
+                try {
+                    if (isSiteWalletUrl(url)) {
+                        const requestUrl = String(url);
+                        this.addEventListener('load', function () {
+                            if (this.status < 200 || this.status >= 300) return;
+                            try {
+                                const body = this.responseType === 'json' ? this.response
+                                    : (!this.responseType || this.responseType === 'text' ? this.responseText : null);
+                                emitSiteWalletTraffic(requestUrl, body);
+                            } catch (error) { /* 读取失败忽略 */ }
+                        });
+                    }
+                } catch (error) { /* 嗅探失败不影响页面请求 */ }
+                return originalOpen.apply(this, arguments);
+            };
+        }
+        const originalFetch = window.fetch;
+        if (typeof originalFetch === 'function' && !originalFetch.__gmgnDebotFetchHooked) {
+            const hookedFetch = function (input) {
+                const promise = originalFetch.apply(this, arguments);
+                try {
+                    const url = typeof input === 'string' ? input : (input && input.url);
+                    if (isSiteWalletUrl(url)) {
+                        promise.then((response) => {
+                            if (!response || !response.ok) return;
+                            response.clone().text().then((text) => emitSiteWalletTraffic(url, text)).catch(() => {});
+                        }).catch(() => { /* 页面自己处理请求失败 */ });
+                    }
+                } catch (error) { /* 不影响页面请求 */ }
+                return promise;
+            };
+            hookedFetch.__gmgnDebotFetchHooked = true;
+            window.fetch = hookedFetch;
+        }
+    })();
 })();

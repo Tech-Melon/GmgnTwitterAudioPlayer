@@ -46,8 +46,17 @@ test('sm-activity record maps to unified wallet item', () => {
         pu: 17062.859186443111,
         bts: 1,
         ts: 1795251698,
-        bct: 1795251159
+        bct: 1795251159,
+        sm: 1
     });
+});
+test('followed-address activity keeps OKX alias and is not tagged as smart money', () => {
+    okx.resetState();
+    const [item] = okx.normalizeMessage(frame('dex-market-tracker-activity', [record({
+        addressAlias: '技术瓜测试', txHash: 'followed-tx'
+    })]));
+    assert.equal(item.rk, '技术瓜测试');
+    assert.equal(item.sm, undefined);
 });
 test('display action wins over raw action (1/2 buy, 3 reduce, 4 clear)', () => {
     const cases = [

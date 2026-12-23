@@ -13,7 +13,13 @@ let configCache = {
     gmgnTwitterRemark: false,
     gmgnWalletRemark: false,
     // GMGN 钱包开关开启时只播这些 GMGN 分组（group_id）；空数组 = 不限分组
-    gmgnWalletGroups: []
+    gmgnWalletGroups: [],
+    // Debot / OKX 同款：直接用网站关注列表 + 备注 + 分组（默认关，关时沿用插件钱包字典）
+    debotWalletRemark: false,
+    debotWalletGroups: [],
+    debotRespectSound: true,   // 遵守 Debot 上每个钱包的「声音」开关（默认遵守）
+    okxWalletRemark: false,
+    okxWalletGroups: []
 };
 
 /** 从 storage 结果读取 GMGN 备注开关（缺省：两个都关，沿用插件名单 / 钱包字典） */
@@ -24,7 +30,18 @@ function applyGmgnRemarkToggles(result) {
     if ('gmgnWalletGroups' in result) {
         configCache.gmgnWalletGroups = Array.isArray(result.gmgnWalletGroups) ? result.gmgnWalletGroups : [];
     }
+    if ('debotWalletRemark' in result) configCache.debotWalletRemark = result.debotWalletRemark === true;
+    if ('debotWalletGroups' in result) {
+        configCache.debotWalletGroups = Array.isArray(result.debotWalletGroups) ? result.debotWalletGroups : [];
+    }
+    if ('debotRespectSound' in result) configCache.debotRespectSound = result.debotRespectSound !== false;
+    if ('okxWalletRemark' in result) configCache.okxWalletRemark = result.okxWalletRemark === true;
+    if ('okxWalletGroups' in result) {
+        configCache.okxWalletGroups = Array.isArray(result.okxWalletGroups) ? result.okxWalletGroups : [];
+    }
 }
+
+const SITE_WALLET_CONFIG_KEYS = ['debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups'];
 let isCacheReady = false;
 let pendingWsMessages = [];
 let pendingWalletMessages = [];
@@ -1181,8 +1198,8 @@ function syncInjectFilters() {
         : {};
     // GMGN 页面以 GMGN 关注列表为准（WS 只推关注钱包），不再按插件钱包字典过滤；
     // 选了 GMGN 分组时只放行分组内地址（空列表 = inject 层不过滤，交给 content 兜底）
-    const walletAddrs = isGmgnWalletRemarkOn()
-        ? getGmgnGroupWalletAddrs()
+    const walletAddrs = isSiteWalletModeOn()
+        ? getSiteGroupWalletAddrs()
         : Object.keys(dict)
             .map((addr) => String(addr || '').trim().toLowerCase())
             .filter(Boolean);
@@ -1664,10 +1681,11 @@ function lookupGmgnTwitterRemark(handle) {
  * - 其余情况（开关关闭 / Debot / OKX）：沿用插件钱包字典 rename，不在字典内返回空串（跳过播报）
  */
 function resolveWalletSpeakerName(item, maker) {
-    if (isGmgnWalletRemarkOn()) {
-        const entry = gmgnRemarkState.cache.wallet[maker];
+    if (isSiteWalletModeOn()) {
+        // GMGN 备注来自嗅探表；Debot / OKX 备注由推送自带（item.rk）
+        const entry = getPagePlatform() === 'gmgn' ? gmgnRemarkState.cache.wallet[maker] : null;
         return GmgnRemarksApi.resolveWalletName({
-            remark: entry && entry.n,
+            remark: (entry && entry.n) || (item && item.rk),
             nickname: item && item.nm,
             address: item && item.m
         });
@@ -1679,6 +1697,137 @@ function resolveWalletSpeakerName(item, maker) {
 }
 
 initGmgnRemarkCache();
+
+// ════════════════════════════════════════════════════════════
+// 🌐 Debot / OKX「直接用网站关注列表、备注和分组」（与 GMGN 同款，三平台互不影响）
+// 备注、Debot 分组、Debot 声音开关都由推送自带；分组列表 / OKX 分组成员靠被动嗅探落表
+// ════════════════════════════════════════════════════════════
+const SiteWalletApi = typeof GmgnSiteWallet !== 'undefined' ? GmgnSiteWallet : null;
+const SITE_WALLET_STORAGE_KEY = SiteWalletApi ? SiteWalletApi.STORAGE_KEY : 'siteWalletCache';
+const siteWalletState = {
+    cache: SiteWalletApi ? SiteWalletApi.createEmptyCache() : null,
+    loaded: false,
+    pendingUpdates: [],
+    saveTimer: null
+};
+
+/** 当前页面是否启用「直接用网站关注列表和备注」；只依赖函数声明与全局，可在 const 初始化前调用 */
+function isSiteWalletModeOn() {
+    const platform = getPagePlatform();
+    if (platform === 'gmgn') return isGmgnWalletRemarkOn();
+    if (typeof GmgnRemarks === 'undefined') return false;
+    if (platform === 'debot') return configCache.debotWalletRemark === true;
+    if (platform === 'okx') return configCache.okxWalletRemark === true;
+    return false;
+}
+
+function getSiteSelectedGroups(platform) {
+    const list = platform === 'debot' ? configCache.debotWalletGroups : configCache.okxWalletGroups;
+    return Array.isArray(list) ? list : [];
+}
+
+/** 网站模式下的跳过原因（分组 / Debot 声音开关）；不跳过返回 null */
+function getSiteWalletSkip(item, maker) {
+    if (!isSiteWalletModeOn()) return null;
+    const platform = getPagePlatform();
+    if (platform === 'gmgn') {
+        return isWalletInSelectedGmgnGroups(maker)
+            ? null
+            : { reason: '不在所选 GMGN 分组', details: { maker } };
+    }
+    // 网站模式只播用户自己关注的地址：OKX 聪明钱频道、Debot 非追踪钱包（跨平台关注等）一律跳过
+    if (platform === 'okx' && item && item.sm === 1) {
+        return { reason: '非 OKX 关注地址（聪明钱频道）', details: { maker } };
+    }
+    if (platform === 'debot' && item && item.fw === 0) {
+        return { reason: '非 Debot 追踪钱包', details: { maker } };
+    }
+    if (platform === 'debot' && configCache.debotRespectSound !== false && item && item.sd === 0) {
+        return { reason: 'Debot 已关闭该钱包声音', details: { maker } };
+    }
+    if (!SiteWalletApi) return null;
+    const cache = siteWalletState.cache;
+    if (!SiteWalletApi.isWalletInSelectedGroups(platform, item, cache, getSiteSelectedGroups(platform))) {
+        return { reason: platform === 'debot' ? '不在所选 Debot 分组' : '不在所选 OKX 分组', details: { maker } };
+    }
+    return null;
+}
+
+/** inject 层地址白名单：GMGN / OKX 按分组成员；Debot 分组在推送里，inject 层不过滤 */
+function getSiteGroupWalletAddrs() {
+    const platform = getPagePlatform();
+    if (platform === 'gmgn') return getGmgnGroupWalletAddrs();
+    try {
+        if (platform !== 'okx' || !SiteWalletApi || !siteWalletState.loaded) return [];
+        return SiteWalletApi.listOkxGroupWallets(siteWalletState.cache, configCache.okxWalletGroups);
+    } catch (error) {
+        return [];
+    }
+}
+
+function scheduleSiteWalletSave() {
+    if (siteWalletState.saveTimer) return;
+    siteWalletState.saveTimer = setTimeout(() => {
+        siteWalletState.saveTimer = null;
+        if (!hasLiveExtensionContext()) return;
+        try {
+            chrome.storage.local.set({ [SITE_WALLET_STORAGE_KEY]: siteWalletState.cache }, () => {
+                void chrome.runtime.lastError;
+            });
+        } catch (error) {
+            // 扩展重载导致上下文失效时忽略
+        }
+    }, GMGN_REMARK_SAVE_DELAY_MS);
+}
+
+function applySiteWalletUpdate(update) {
+    if (!update) return;
+    if (!siteWalletState.loaded) {
+        siteWalletState.pendingUpdates.push(update);
+        return;
+    }
+    if (!SiteWalletApi.applySiteWalletUpdate(siteWalletState.cache, update)) return;
+    scheduleSiteWalletSave();
+    if (update.kind === 'members' && isSiteWalletModeOn()) syncInjectFilters();
+}
+
+function onSiteWalletStorageChanged(newValue) {
+    // 本 Tab 还有未落盘的改动时不覆盖；单平台单页面场景下足够
+    if (!SiteWalletApi || !siteWalletState.loaded || siteWalletState.saveTimer) return;
+    siteWalletState.cache = SiteWalletApi.normalizeCache(newValue);
+    if (isSiteWalletModeOn()) syncInjectFilters();
+}
+
+function initSiteWalletCache() {
+    const platform = getPagePlatform();
+    if (!SiteWalletApi || (platform !== 'debot' && platform !== 'okx')) return;
+    window.addEventListener('GMGN_SITE_WALLET_TRAFFIC', (e) => {
+        const detail = e && e.detail;
+        if (!detail || detail.platform !== platform) return;
+        const update = SiteWalletApi.interpretSiteWalletTraffic(detail);
+        if (update) debugLog(`📂 [GMGN 盯盘伴侣] ${platform} 钱包分组更新: ${update.kind}`);
+        applySiteWalletUpdate(update);
+    });
+    const finish = (stored) => {
+        siteWalletState.cache = SiteWalletApi.normalizeCache(stored);
+        siteWalletState.loaded = true;
+        let changed = false;
+        siteWalletState.pendingUpdates.splice(0).forEach((update) => {
+            changed = SiteWalletApi.applySiteWalletUpdate(siteWalletState.cache, update) || changed;
+        });
+        if (changed) scheduleSiteWalletSave();
+        if (isSiteWalletModeOn()) syncInjectFilters();
+    };
+    try {
+        chrome.storage.local.get([SITE_WALLET_STORAGE_KEY], (result) => {
+            finish(chrome.runtime.lastError ? null : (result && result[SITE_WALLET_STORAGE_KEY]));
+        });
+    } catch (error) {
+        finish(null);
+    }
+}
+
+initSiteWalletCache();
 
 function classifyTwitterPlay(trigger) {
     if (TwitterPlayPriority) {
@@ -2866,7 +3015,7 @@ document.addEventListener('visibilitychange', () => {
             TabLeader.init();
         }
         try {
-            chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups'], async (result) => {
+            chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', ...SITE_WALLET_CONFIG_KEYS], async (result) => {
                 if (chrome.runtime.lastError) return;
             if (result.twitterAudioMappings) configCache.mappings = result.twitterAudioMappings;
             configCache.defaultAudio = result.defaultAudio || 'sounds/default.MP3';
@@ -2968,7 +3117,7 @@ function convertBase64ToBlobUrl(customAudiosObj) {
     }
 }
 
-chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups'], async (result) => { // 🌟 数组加了高级定制选项+旧版字段用于迁移
+chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', ...SITE_WALLET_CONFIG_KEYS], async (result) => { // 🌟 数组加了高级定制选项+旧版字段用于迁移
     if (result.twitterAudioMappings) configCache.mappings = result.twitterAudioMappings;
     if (result.defaultAudio) configCache.defaultAudio = result.defaultAudio;
     if (!configCache.defaultAudio) configCache.defaultAudio = 'sounds/default.MP3';
@@ -3209,6 +3358,17 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
             configCache.gmgnWalletRemark = changes.gmgnWalletRemark.newValue === true;
             // 切换后 inject 层的钱包字典过滤要同步开 / 关
             syncInjectFilters();
+        }
+        if (SITE_WALLET_CONFIG_KEYS.some((key) => key in changes)) {
+            const next = {};
+            SITE_WALLET_CONFIG_KEYS.forEach((key) => {
+                if (key in changes) next[key] = changes[key].newValue;
+            });
+            applyGmgnRemarkToggles(next);
+            syncInjectFilters();
+        }
+        if (changes[SITE_WALLET_STORAGE_KEY]) {
+            onSiteWalletStorageChanged(changes[SITE_WALLET_STORAGE_KEY].newValue);
         }
         if ('gmgnWalletGroups' in changes) {
             const next = changes.gmgnWalletGroups.newValue;
@@ -4000,11 +4160,10 @@ function getWalletPreSubmitSkip(item) {
     if (isWalletTokenBlocked(item, blockedSymbols)) {
         return { reason: '代币名屏蔽', details: { tokenSymbol: item.bs } };
     }
-    if (!isWalletInSelectedGmgnGroups(String(item.m).toLowerCase())) {
-        return { reason: '不在所选 GMGN 分组', details: { maker: String(item.m).toLowerCase() } };
-    }
+    const siteSkip = getSiteWalletSkip(item, String(item.m).toLowerCase());
+    if (siteSkip) return siteSkip;
     const dict = configCache.walletDictionary;
-    if (dict && !isGmgnWalletRemarkOn()) {
+    if (dict && !isSiteWalletModeOn()) {
         const walletInfo = dict[String(item.m).toLowerCase()];
         if (!walletInfo || !walletInfo.rename || String(walletInfo.rename).trim() === '') {
             return { reason: '钱包不在监控字典中', details: { maker: String(item.m).toLowerCase() } };
@@ -4195,17 +4354,18 @@ async function handleWalletMsg(e) {
         }
     }
 
-    if (!isGmgnWalletRemarkOn() && !configCache.walletDictionary) {
+    if (!isSiteWalletModeOn() && !configCache.walletDictionary) {
         logWalletSkip('钱包字典尚未加载', item);
         return;
     }
-    if (!isWalletInSelectedGmgnGroups(maker)) {
-        logWalletSkip('不在所选 GMGN 分组', item, { maker });
+    const siteSkip = getSiteWalletSkip(item, maker);
+    if (siteSkip) {
+        logWalletSkip(siteSkip.reason, item, siteSkip.details);
         return;
     }
     const rename = resolveWalletSpeakerName(item, maker);
     if (!rename) {
-        logWalletSkip(isGmgnWalletRemarkOn() ? '无法确定钱包播报名' : '钱包不在监控字典中', item, { maker });
+        logWalletSkip(isSiteWalletModeOn() ? '无法确定钱包播报名' : '钱包不在监控字典中', item, { maker });
         return;
     }
     const chain = normalizeWalletChain(item.n);

@@ -532,6 +532,18 @@
         #wsBlockDetails > summary::marker,
         #walletExportDetails > summary::marker { content: ''; }
 
+        /* 网站关注列表模式：分组勾选区 */
+        .site-wallet-groups { margin: -4px 0 12px; padding: 8px 10px; border: 1px solid #e5e5ea; border-radius: 8px; }
+        .site-wallet-groups-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; font-weight: 500; color: var(--text-main); }
+        .site-wallet-groups-head span + span { font-size: 11px; font-weight: 400; color: var(--text-sec); }
+        .site-wallet-group-list { display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; }
+        .site-wallet-groups-tip { font-size: 10px; color: var(--text-sec); line-height: 1.4; margin-top: 6px; }
+        .site-wallet-respect { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 8px; font-size: 12px; color: var(--text-main); cursor: pointer; }
+        .site-wallet-respect input { margin-top: 2px; }
+        @media (prefers-color-scheme: dark) {
+            .site-wallet-groups { border-color: #3a3a3c; }
+        }
+
         /* 推特高级：默认收起的低频选项 */
         #twitterAdvancedDetails {
             margin-top: 12px;
@@ -1060,24 +1072,70 @@
     <div id="tab-wallet" class="tab-content">
         <div class="card">
             <h4>💰 钱包监控设置</h4>
-            <div class="setting-row" style="margin-bottom: 12px;">
-                <div class="setting-row-text">
-                    <p class="setting-row-title">GMGN 直接用关注列表和备注</p>
-                    <p class="setting-row-hint">开：GMGN 关注的钱包都播，念 GMGN 备注（无备注念实名昵称或地址前 4 位），不用导入。关：只播下方钱包字典里的地址。仅影响 GMGN 页面</p>
+            <!-- 网站关注列表模式：GMGN / Debot / OKX 各一块，只显示当前启用平台那块（popup.js SITE_WALLETS） -->
+            <div id="siteWallet_gmgn" class="site-wallet-block">
+                <div class="setting-row" style="margin-bottom: 12px;">
+                    <div class="setting-row-text">
+                        <p class="setting-row-title">GMGN 直接用关注列表和备注</p>
+                        <p class="setting-row-hint">开：GMGN 关注的钱包都播，念 GMGN 备注（无备注念实名昵称或地址前 4 位），不用导入。关：只播下方钱包字典里的地址。仅影响 GMGN 页面</p>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="gmgnWalletRemarkToggle">
+                        <span class="slider"></span>
+                    </label>
                 </div>
-                <label class="switch">
-                    <input type="checkbox" id="gmgnWalletRemarkToggle">
-                    <span class="slider"></span>
-                </label>
+                <div id="gmgnWalletGroupBlock" class="site-wallet-groups" style="display: none;">
+                    <div class="site-wallet-groups-head">
+                        <span>只播这些 GMGN 分组</span>
+                        <span id="gmgnWalletGroupBadge">全部分组</span>
+                    </div>
+                    <div id="gmgnWalletGroupList" class="site-wallet-group-list"></div>
+                    <div class="site-wallet-groups-tip">不勾选 = 播全部关注钱包。分组列表来自 GMGN 页面，在 GMGN 新建 / 调整分组后刷新一次 GMGN 页面即可同步。</div>
+                </div>
             </div>
-            <!-- GMGN 分组：开关开启时才显示；不勾任何分组 = 全部关注钱包 -->
-            <div id="gmgnWalletGroupBlock" style="display: none; margin: -4px 0 12px; padding: 8px 10px; border: 1px solid #e5e5ea; border-radius: 8px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                    <span style="font-size: 12px; color: var(--text-main); font-weight: 500;">只播这些 GMGN 分组</span>
-                    <span id="gmgnWalletGroupBadge" style="font-size: 11px; color: var(--text-sec);">全部分组</span>
+            <div id="siteWallet_debot" class="site-wallet-block" style="display: none;">
+                <div class="setting-row" style="margin-bottom: 12px;">
+                    <div class="setting-row-text">
+                        <p class="setting-row-title">Debot 直接用追踪列表和备注</p>
+                        <p class="setting-row-hint">开：Debot 追踪的钱包都播，念 Debot 备注（无备注念别名或地址前 4 位），不用导入。关：只播下方钱包字典里的地址。仅影响 Debot 页面</p>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="debotWalletRemarkToggle">
+                        <span class="slider"></span>
+                    </label>
                 </div>
-                <div id="gmgnWalletGroupList" style="display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 12px;"></div>
-                <div style="font-size: 10px; color: var(--text-sec); line-height: 1.4; margin-top: 6px;">不勾选 = 播全部关注钱包。分组列表来自 GMGN 页面，在 GMGN 新建 / 调整分组后刷新一次 GMGN 页面即可同步。</div>
+                <div id="debotWalletGroupBlock" class="site-wallet-groups" style="display: none;">
+                    <label class="site-wallet-respect">
+                        <input type="checkbox" id="debotRespectSoundToggle" checked>
+                        <span>遵守 Debot 每个钱包的「声音」开关（在 Debot 关掉声音的钱包不播）</span>
+                    </label>
+                    <div class="site-wallet-groups-head">
+                        <span>只播这些 Debot 分组</span>
+                        <span id="debotWalletGroupBadge">全部分组</span>
+                    </div>
+                    <div id="debotWalletGroupList" class="site-wallet-group-list"></div>
+                    <div class="site-wallet-groups-tip">不勾选 = 播全部追踪钱包。分组列表来自 Debot 监控页，在 Debot 调整分组后刷新一次 Debot 页面即可同步。</div>
+                </div>
+            </div>
+            <div id="siteWallet_okx" class="site-wallet-block" style="display: none;">
+                <div class="setting-row" style="margin-bottom: 12px;">
+                    <div class="setting-row-text">
+                        <p class="setting-row-title">OKX 直接用关注地址和备注</p>
+                        <p class="setting-row-hint">开：OKX 关注的地址都播（不含 KOL / 聪明钱），念 OKX 备注（无备注念地址前 4 位），不用导入。关：只播下方钱包字典里的地址。仅影响 OKX 页面</p>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="okxWalletRemarkToggle">
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div id="okxWalletGroupBlock" class="site-wallet-groups" style="display: none;">
+                    <div class="site-wallet-groups-head">
+                        <span>只播这些 OKX 分组</span>
+                        <span id="okxWalletGroupBadge">全部分组</span>
+                    </div>
+                    <div id="okxWalletGroupList" class="site-wallet-group-list"></div>
+                    <div class="site-wallet-groups-tip">不勾选 = 播全部关注地址。OKX 推送不带分组：勾选后请在 OKX「关注地址」页点开一次该分组，插件才能同步成员（标「未同步」的分组暂不过滤）。</div>
+                </div>
             </div>
             <div class="wallet-chain-selector" aria-label="钱包播报链">
                 <div class="wallet-chain-selector-header">
