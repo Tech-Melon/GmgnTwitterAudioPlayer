@@ -1070,6 +1070,15 @@
                     <span class="slider"></span>
                 </label>
             </div>
+            <!-- GMGN 分组：开关开启时才显示；不勾任何分组 = 全部关注钱包 -->
+            <div id="gmgnWalletGroupBlock" style="display: none; margin: -4px 0 12px; padding: 8px 10px; border: 1px solid #e5e5ea; border-radius: 8px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                    <span style="font-size: 12px; color: var(--text-main); font-weight: 500;">只播这些 GMGN 分组</span>
+                    <span id="gmgnWalletGroupBadge" style="font-size: 11px; color: var(--text-sec);">全部分组</span>
+                </div>
+                <div id="gmgnWalletGroupList" style="display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 12px;"></div>
+                <div style="font-size: 10px; color: var(--text-sec); line-height: 1.4; margin-top: 6px;">不勾选 = 播全部关注钱包。分组列表来自 GMGN 页面，在 GMGN 新建 / 调整分组后刷新一次 GMGN 页面即可同步。</div>
+            </div>
             <div class="wallet-chain-selector" aria-label="钱包播报链">
                 <div class="wallet-chain-selector-header">
                     <div class="wallet-chain-selector-title">

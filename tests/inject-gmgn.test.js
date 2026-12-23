@@ -90,7 +90,7 @@ test('remark sniffer forwards GMGN remark traffic and ignores other XHR', () => 
     walletEdit.send('{"chain":"sol","remark_addresses":[["A","n",""]]}');
     walletEdit.respond(200, '{"code":0}');
 
-    for (const url of ['/api/v1/follow/follow_wallet_list', '/api/v1/show_remark_tokens/sol', '/gmgn-go-follow/api/v1/remark/list']) {
+    for (const url of ['/api/v1/follow/follow_wallet_list', '/api/v1/show_remark_tokens/sol', '/gmgn-go-follow/api/v1/remark/list', '/vas/api/v1/follow/follow_wallet_trade_list']) {
         const other = new context.XMLHttpRequest();
         other.open('POST', url);
         other.send('{}');
@@ -111,7 +111,10 @@ test('inject endpoint whitelist matches lib/gmgn-remarks.js', () => {
         '/vas/api/v1/twitter/user/remark?a=1', '/vas/api/v1/twitter/user/remark/operate',
         '/vas/api/v1/twitter/user/remark/import', '/api/v1/remark_wallets_multi_chain',
         '/api/v1/remark_wallet_v2', '/api/v1/batch_remark_wallets', '/api/v1/delete_all_remark_wallets/sol',
-        '/api/v1/show_remark_tokens/sol', '/api/v1/remark_tokens', '/gmgn-go-follow/api/v1/remark/update'
+        '/api/v1/show_remark_tokens/sol', '/api/v1/remark_tokens', '/gmgn-go-follow/api/v1/remark/update',
+        '/api/v1/follow/business_group_multi_chain/list?x=1', '/api/v1/follow/follow_wallet_page_multi_chain',
+        '/api/v1/follow/follow_wallet', '/api/v1/follow/unfollow_wallet', '/api/v1/follow/follow_wallet_list',
+        '/api/v1/follow/follow_alert', '/gmgn-go-follow/api/v1/following_list', '/vas/api/v1/follow/follow_wallet_trade_list'
     ];
     for (const url of urls) {
         const xhr = new context.XMLHttpRequest();

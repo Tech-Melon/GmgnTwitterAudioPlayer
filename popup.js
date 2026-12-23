@@ -200,6 +200,9 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         playMappedGenericToggle: document.getElementById('playMappedGenericToggle'), // 名单内无专属铃
         gmgnTwitterRemarkToggle: document.getElementById('gmgnTwitterRemarkToggle'), // GMGN 推特备注（默认关，收在高级里）
         gmgnWalletRemarkToggle: document.getElementById('gmgnWalletRemarkToggle'), // GMGN 钱包关注列表+备注（默认关）
+        gmgnWalletGroupBlock: document.getElementById('gmgnWalletGroupBlock'),
+        gmgnWalletGroupList: document.getElementById('gmgnWalletGroupList'),
+        gmgnWalletGroupBadge: document.getElementById('gmgnWalletGroupBadge'),
         updateNoticeModal: document.getElementById('updateNoticeModal'),
         updateNoticeTitle: document.getElementById('updateNoticeTitle'),
         updateNoticeSub: document.getElementById('updateNoticeSub'),
@@ -658,7 +661,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts',
             'walletFilters', 'walletDictionary', 'blockedWsChannels', 'updateNotice',
             'lastAcknowledgedVersion', 'lastChangelogTabVersion', 'debugLoggingEnabled',
-            'gmgnTwitterRemark', 'gmgnWalletRemark'
+            'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', 'gmgnRemarkCache'
         ], (result) => {
             const mappings = result.twitterAudioMappings || {};
             const customAudios = result.customAudios || {};
@@ -708,6 +711,10 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             if (els.gmgnWalletRemarkToggle) {
                 els.gmgnWalletRemarkToggle.checked = result.gmgnWalletRemark === true;
             }
+            if (els.gmgnWalletGroupBlock) {
+                els.gmgnWalletGroupBlock.style.display = result.gmgnWalletRemark === true ? 'block' : 'none';
+            }
+            renderGmgnWalletGroups(result.gmgnRemarkCache, result.gmgnWalletGroups);
 
             if (els.appVersionLabel) els.appVersionLabel.textContent = `v${APP_VERSION}`;
 
@@ -1568,8 +1575,44 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
     }
     if (els.gmgnWalletRemarkToggle) {
         els.gmgnWalletRemarkToggle.addEventListener('change', (e) => {
-            chrome.storage.local.set({ gmgnWalletRemark: e.target.checked === true }, () => {
-                showToast(e.target.checked ? '已开启：GMGN 关注钱包都播，念 GMGN 备注' : '已关闭：只播钱包字典里的地址');
+            const on = e.target.checked === true;
+            if (els.gmgnWalletGroupBlock) els.gmgnWalletGroupBlock.style.display = on ? 'block' : 'none';
+            chrome.storage.local.set({ gmgnWalletRemark: on }, () => {
+                showToast(on ? '已开启：GMGN 关注钱包都播，念 GMGN 备注' : '已关闭：只播钱包字典里的地址');
+            });
+        });
+    }
+
+    /** GMGN 钱包分组勾选：分组数据由 GMGN 页面嗅探写入 gmgnRemarkCache.groups */
+    function renderGmgnWalletGroups(remarkCache, selectedIds) {
+        if (!els.gmgnWalletGroupList) return;
+        const groups = (remarkCache && remarkCache.groups) || {};
+        const selected = new Set(Array.isArray(selectedIds) ? selectedIds : []);
+        const rows = Object.entries(groups).sort(([, a], [, b]) => (
+            String(a.c).localeCompare(String(b.c)) || String(a.n).localeCompare(String(b.n))
+        ));
+        const multiChain = new Set(rows.map(([, g]) => g.c)).size > 1;
+        els.gmgnWalletGroupList.innerHTML = rows.length
+            ? rows.map(([id, g]) => `
+                <label style="display: flex; align-items: center; gap: 4px; margin: 0; cursor: pointer;">
+                    <input type="checkbox" data-gmgn-group="${escapeHTML(id)}" ${selected.has(id) ? 'checked' : ''}>
+                    <span>${escapeHTML(multiChain ? `${String(g.c).toUpperCase()} · ${g.n}` : g.n)}</span>
+                    <span style="color: var(--text-sec); font-size: 11px;">${Number(g.k) || 0}</span>
+                </label>`).join('')
+            : '<span style="color: var(--text-sec);">还没有分组数据：打开一次 GMGN 页面后再点开插件</span>';
+        const picked = rows.filter(([id]) => selected.has(id)).length;
+        if (els.gmgnWalletGroupBadge) els.gmgnWalletGroupBadge.textContent = picked ? `已选 ${picked} 个` : '全部分组';
+    }
+
+    if (els.gmgnWalletGroupList) {
+        els.gmgnWalletGroupList.addEventListener('change', (e) => {
+            if (!e.target || !e.target.dataset || !e.target.dataset.gmgnGroup) return;
+            const ids = Array.from(els.gmgnWalletGroupList.querySelectorAll('input[data-gmgn-group]:checked'))
+                .map((input) => input.dataset.gmgnGroup);
+            chrome.storage.local.set({ gmgnWalletGroups: ids }, () => {
+                const picked = ids.length;
+                if (els.gmgnWalletGroupBadge) els.gmgnWalletGroupBadge.textContent = picked ? `已选 ${picked} 个` : '全部分组';
+                showToast(picked ? `只播所选 ${picked} 个 GMGN 分组` : '已改为播全部关注钱包');
             });
         });
     }

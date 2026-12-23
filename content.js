@@ -11,7 +11,9 @@ let configCache = {
     debugLoggingEnabled: false,
     // GMGN 专属：推特念 GMGN 备注（默认关）；钱包改用 GMGN 关注列表 + GMGN 备注（默认关，关时沿用插件钱包字典）
     gmgnTwitterRemark: false,
-    gmgnWalletRemark: false
+    gmgnWalletRemark: false,
+    // GMGN 钱包开关开启时只播这些 GMGN 分组（group_id）；空数组 = 不限分组
+    gmgnWalletGroups: []
 };
 
 /** 从 storage 结果读取 GMGN 备注开关（缺省：两个都关，沿用插件名单 / 钱包字典） */
@@ -19,6 +21,9 @@ function applyGmgnRemarkToggles(result) {
     if (!result) return;
     if ('gmgnTwitterRemark' in result) configCache.gmgnTwitterRemark = result.gmgnTwitterRemark === true;
     if ('gmgnWalletRemark' in result) configCache.gmgnWalletRemark = result.gmgnWalletRemark === true;
+    if ('gmgnWalletGroups' in result) {
+        configCache.gmgnWalletGroups = Array.isArray(result.gmgnWalletGroups) ? result.gmgnWalletGroups : [];
+    }
 }
 let isCacheReady = false;
 let pendingWsMessages = [];
@@ -1174,9 +1179,10 @@ function syncInjectFilters() {
     const dict = configCache.walletDictionary && typeof configCache.walletDictionary === 'object'
         ? configCache.walletDictionary
         : {};
-    // GMGN 页面以 GMGN 关注列表为准（WS 只推关注钱包），不再按插件钱包字典过滤
+    // GMGN 页面以 GMGN 关注列表为准（WS 只推关注钱包），不再按插件钱包字典过滤；
+    // 选了 GMGN 分组时只放行分组内地址（空列表 = inject 层不过滤，交给 content 兜底）
     const walletAddrs = isGmgnWalletRemarkOn()
-        ? []
+        ? getGmgnGroupWalletAddrs()
         : Object.keys(dict)
             .map((addr) => String(addr || '').trim().toLowerCase())
             .filter(Boolean);
@@ -1536,7 +1542,13 @@ function scheduleGmgnRemarkSave() {
         const cache = gmgnRemarkState.cache;
         try {
             chrome.storage.local.set({
-                [GMGN_REMARK_STORAGE_KEY]: { twitter: cache.twitter, wallet: cache.wallet, updatedAt: Date.now() }
+                [GMGN_REMARK_STORAGE_KEY]: {
+                    twitter: cache.twitter,
+                    wallet: cache.wallet,
+                    groups: cache.groups,
+                    walletGroups: cache.walletGroups,
+                    updatedAt: Date.now()
+                }
             }, () => { void chrome.runtime.lastError; });
             debugLog(`📝 [GMGN 盯盘伴侣] GMGN 备注表已保存: 推特 ${Object.keys(cache.twitter).length} / 钱包 ${Object.keys(cache.wallet).length}`);
         } catch (error) {
@@ -1554,7 +1566,34 @@ function applyGmgnRemarkUpdate(update) {
     if (GmgnRemarksApi.applyRemarkUpdate(gmgnRemarkState.cache, update)) {
         gmgnRemarkState.unsavedUpdates.push(update);
         scheduleGmgnRemarkSave();
+        if (update.kind === 'walletGroups') refreshGmgnGroupFilter();
     }
+}
+
+function hasSelectedGmgnWalletGroups() {
+    return Array.isArray(configCache.gmgnWalletGroups) && configCache.gmgnWalletGroups.length > 0;
+}
+
+/** 分组成员变化时，按需刷新 inject 层的地址白名单（未启用分组过滤时不做任何事） */
+function refreshGmgnGroupFilter() {
+    if (isGmgnWalletRemarkOn() && hasSelectedGmgnWalletGroups()) syncInjectFilters();
+}
+
+/** inject 层白名单：所选分组内地址；未选分组 / 尚未就绪返回空数组（= 不过滤） */
+function getGmgnGroupWalletAddrs() {
+    try {
+        if (!hasSelectedGmgnWalletGroups() || !gmgnRemarkState.loaded) return [];
+        return GmgnRemarksApi.listWalletsInGroups(gmgnRemarkState.cache, configCache.gmgnWalletGroups);
+    } catch (error) {
+        // syncInjectFilters 早于本段 const 初始化被调用时（暂时性死区）按不过滤处理
+        return [];
+    }
+}
+
+/** GMGN 钱包开关开启且选了分组时，钱包必须在所选分组内 */
+function isWalletInSelectedGmgnGroups(maker) {
+    if (!isGmgnWalletRemarkOn() || !hasSelectedGmgnWalletGroups()) return true;
+    return GmgnRemarksApi.isWalletInGroups(gmgnRemarkState.cache, maker, configCache.gmgnWalletGroups);
 }
 
 /** 其他 Tab（或本 Tab）写入后：以最新存储为基准，重放本 Tab 尚未落盘的更新 */
@@ -1565,6 +1604,7 @@ function onGmgnRemarkStorageChanged(newValue) {
         GmgnRemarksApi.applyRemarkUpdate(cache, update);
     });
     gmgnRemarkState.cache = cache;
+    refreshGmgnGroupFilter();
 }
 
 /** storage 读完（或读失败）后启用内存表，并补上期间到达的更新 */
@@ -1579,6 +1619,7 @@ function finishGmgnRemarkLoad(cache, changedByColdStart) {
         }
     });
     if (changed) scheduleGmgnRemarkSave();
+    refreshGmgnGroupFilter();
 }
 
 function initGmgnRemarkCache() {
@@ -2825,7 +2866,7 @@ document.addEventListener('visibilitychange', () => {
             TabLeader.init();
         }
         try {
-            chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark'], async (result) => {
+            chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups'], async (result) => {
                 if (chrome.runtime.lastError) return;
             if (result.twitterAudioMappings) configCache.mappings = result.twitterAudioMappings;
             configCache.defaultAudio = result.defaultAudio || 'sounds/default.MP3';
@@ -2927,7 +2968,7 @@ function convertBase64ToBlobUrl(customAudiosObj) {
     }
 }
 
-chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark'], async (result) => { // 🌟 数组加了高级定制选项+旧版字段用于迁移
+chrome.storage.local.get(['twitterAudioMappings', 'customAudios', 'defaultAudio', 'isMasterEnabled', 'enableTwitter', 'enableWallet', 'enableGmgn', 'enableDebot', 'enableOkx', 'globalVolume', 'twitterVolume', 'walletVolume', 'eventFilters', 'playDefaultUnmapped', 'playMappedGeneric', 'enableTTS', 'ttsVoice', 'ttsRate', 'ttsPitch', 'twitterTts', 'walletTts', 'walletFilters', 'walletDictionary', 'blockedWsChannels', 'debugLoggingEnabled', 'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups'], async (result) => { // 🌟 数组加了高级定制选项+旧版字段用于迁移
     if (result.twitterAudioMappings) configCache.mappings = result.twitterAudioMappings;
     if (result.defaultAudio) configCache.defaultAudio = result.defaultAudio;
     if (!configCache.defaultAudio) configCache.defaultAudio = 'sounds/default.MP3';
@@ -3167,6 +3208,11 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
         if ('gmgnWalletRemark' in changes) {
             configCache.gmgnWalletRemark = changes.gmgnWalletRemark.newValue === true;
             // 切换后 inject 层的钱包字典过滤要同步开 / 关
+            syncInjectFilters();
+        }
+        if ('gmgnWalletGroups' in changes) {
+            const next = changes.gmgnWalletGroups.newValue;
+            configCache.gmgnWalletGroups = Array.isArray(next) ? next : [];
             syncInjectFilters();
         }
         if (changes.customAudios) {
@@ -3954,6 +4000,9 @@ function getWalletPreSubmitSkip(item) {
     if (isWalletTokenBlocked(item, blockedSymbols)) {
         return { reason: '代币名屏蔽', details: { tokenSymbol: item.bs } };
     }
+    if (!isWalletInSelectedGmgnGroups(String(item.m).toLowerCase())) {
+        return { reason: '不在所选 GMGN 分组', details: { maker: String(item.m).toLowerCase() } };
+    }
     const dict = configCache.walletDictionary;
     if (dict && !isGmgnWalletRemarkOn()) {
         const walletInfo = dict[String(item.m).toLowerCase()];
@@ -4148,6 +4197,10 @@ async function handleWalletMsg(e) {
 
     if (!isGmgnWalletRemarkOn() && !configCache.walletDictionary) {
         logWalletSkip('钱包字典尚未加载', item);
+        return;
+    }
+    if (!isWalletInSelectedGmgnGroups(maker)) {
+        logWalletSkip('不在所选 GMGN 分组', item, { maker });
         return;
     }
     const rename = resolveWalletSpeakerName(item, maker);

@@ -499,11 +499,11 @@
     // 命中备注接口才挂 load 监听，把原始请求/响应交给 content.js
     // （lib/gmgn-remarks.js 在 content 世界解析并落表；同一文件无法同时注入两个世界）。
     // ════════════════════════════════════════════════════════
-    const REMARK_API_PATH_RE = /^\/(?:vas\/api\/v1\/twitter\/user\/remark(?:\/operate|\/import)?|api\/v1\/(?:remark_wallets_multi_chain|remark_wallet_v2|batch_remark_wallets|delete_all_remark_wallets\/[^/?#]+))\/?$/;
+    const REMARK_API_PATH_RE = /^\/(?:vas\/api\/v1\/twitter\/user\/remark(?:\/operate|\/import)?|api\/v1\/(?:remark_wallets_multi_chain|remark_wallet_v2|batch_remark_wallets|delete_all_remark_wallets\/[^/?#]+|follow\/(?:business_group_multi_chain\/list|follow_wallet_page_multi_chain|follow_wallet|unfollow_wallet)))\/?$/;
 
     function isRemarkApiUrl(url) {
         const text = String(url == null ? '' : url);
-        if (text.indexOf('remark') === -1) return false;
+        if (text.indexOf('remark') === -1 && text.indexOf('follow') === -1) return false;
         let path = text.split(/[?#]/)[0];
         try {
             path = new URL(text, location.href).pathname;

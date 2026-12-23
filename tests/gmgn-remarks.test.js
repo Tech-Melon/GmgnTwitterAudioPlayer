@@ -160,8 +160,79 @@ test('page localStorage cold start reads the owner-scoped GMGN cache', () => {
     assert.equal(readPageTwitterRemarkCache({ getItem: () => null }), null);
 });
 
+test('wallet groups: list replaces per chain, follow page builds membership, filter helpers', () => {
+    const { isWalletInGroups, listWalletsInGroups } = require('../lib/gmgn-remarks.js');
+    const cache = createEmptyCache();
+    cache.groups.bscgroup = { n: 'BSC 组', c: 'bsc', k: 1 };
+    cache.groups.oldsol = { n: '已删除', c: 'sol', k: 0 };
+
+    const groups = interpretRemarkTraffic({
+        url: '/api/v1/follow/business_group_multi_chain/list?x=1',
+        requestBody: JSON.stringify({ chain: ['sol'], business_type: 'wallet' }),
+        response: ok({ business_type: 'wallet', list: [
+            { group_id: 'g-alpha', group_name: 'alpha群大神', chain: 'sol', wallet_nums: 12 },
+            { group_id: 'g-default', group_name: 'default', chain: 'sol', wallet_nums: 262 }
+        ] })
+    });
+    assert.equal(applyRemarkUpdate(cache, groups), true);
+    assert.deepEqual(Object.keys(cache.groups).sort(), ['bscgroup', 'g-alpha', 'g-default']);
+    assert.deepEqual(cache.groups['g-alpha'], { n: 'alpha群大神', c: 'sol', k: 12 });
+
+    const tokenGroups = interpretRemarkTraffic({
+        url: '/api/v1/follow/business_group_multi_chain/list',
+        requestBody: JSON.stringify({ chain: ['sol'], business_type: 'token' }),
+        response: ok({ business_type: 'token', list: [] })
+    });
+    assert.equal(tokenGroups, null, 'token groups ignored');
+
+    const page = interpretRemarkTraffic({
+        url: '/api/v1/follow/follow_wallet_page_multi_chain',
+        requestBody: JSON.stringify({ chain: ['sol'], page_size: 2000 }),
+        response: ok({ list: [
+            { following_address: 'AddrA', chain: 'sol', group_ids: ['g-alpha'] },
+            { following_address: 'AddrB', chain: 'sol', group_ids: ['g-default'] }
+        ], next_cursor: '', has_more: false })
+    });
+    assert.equal(page.mode, 'replace');
+    assert.equal(applyRemarkUpdate(cache, page), true);
+    assert.equal(isWalletInGroups(cache, 'ADDRA', ['g-alpha']), true);
+    assert.equal(isWalletInGroups(cache, 'addrb', ['g-alpha']), false);
+    assert.equal(isWalletInGroups(cache, 'unknown', ['g-alpha']), false);
+    assert.equal(isWalletInGroups(cache, 'unknown', []), true, 'no selection = no filter');
+    assert.deepEqual(listWalletsInGroups(cache, ['g-alpha']), ['addra']);
+
+    // 移入分组：follow_wallet 请求体 group_ids 为完整分组
+    const move = interpretRemarkTraffic({
+        url: '/api/v1/follow/follow_wallet',
+        requestBody: JSON.stringify({ chain: 'sol', wallet_addresses: ['AddrB'], group_ids: ['g-alpha', 'g-default'] }),
+        response: ok({})
+    });
+    assert.equal(applyRemarkUpdate(cache, move), true);
+    assert.equal(isWalletInGroups(cache, 'addrb', ['g-alpha']), true);
+
+    // 移出单个分组 / 取关
+    const leave = interpretRemarkTraffic({
+        url: '/api/v1/follow/unfollow_wallet',
+        requestBody: JSON.stringify({ chain: 'sol', wallet_addresses: ['AddrB'], group_id: 'g-alpha' }),
+        response: ok({})
+    });
+    assert.equal(applyRemarkUpdate(cache, leave), true);
+    assert.deepEqual(cache.walletGroups.addrb.g, ['g-default']);
+    const unfollow = interpretRemarkTraffic({
+        url: '/api/v1/follow/unfollow_wallet',
+        requestBody: JSON.stringify({ chain: 'sol', wallet_addresses: ['AddrA'] }),
+        response: ok({})
+    });
+    assert.equal(applyRemarkUpdate(cache, unfollow), true);
+    assert.equal('addra' in cache.walletGroups, false);
+
+    const restored = normalizeCache(JSON.parse(JSON.stringify(cache)));
+    assert.deepEqual(restored.walletGroups, cache.walletGroups);
+    assert.deepEqual(restored.groups, cache.groups);
+});
+
 test('normalizeCache drops malformed storage data', () => {
     const cache = normalizeCache({ twitter: { '@Foo': ' 备注 ', bad: '' }, wallet: { A: { n: 'x', c: 'SOL' }, B: null } });
-    assert.deepEqual(cache, { twitter: { foo: '备注' }, wallet: { a: { n: 'x', c: 'sol' } } });
-    assert.deepEqual(normalizeCache(null), { twitter: {}, wallet: {} });
+    assert.deepEqual(cache, { twitter: { foo: '备注' }, wallet: { a: { n: 'x', c: 'sol' } }, groups: {}, walletGroups: {} });
+    assert.deepEqual(normalizeCache(null), { twitter: {}, wallet: {}, groups: {}, walletGroups: {} });
 });
