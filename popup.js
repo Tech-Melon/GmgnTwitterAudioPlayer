@@ -195,6 +195,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
         enableDebotToggle: document.getElementById('enableDebotToggle'),
         enableOkxToggle: document.getElementById('enableOkxToggle'),
         debugLoggingToggle: document.getElementById('debugLoggingToggle'),
+        scrollTopBtnToggle: document.getElementById('scrollTopBtnToggle'), // GMGN 推特监控回到顶部按钮（默认开）
         playDefaultToggle: document.getElementById('playDefaultToggle'), // 名单外账号提醒
         enableTTSToggle: document.getElementById('enableTTSToggle'), // AI 念名
         playMappedGenericToggle: document.getElementById('playMappedGenericToggle'), // 名单内无专属铃
@@ -663,7 +664,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             'lastAcknowledgedVersion', 'lastChangelogTabVersion', 'debugLoggingEnabled',
             'gmgnTwitterRemark', 'gmgnWalletRemark', 'gmgnWalletGroups', 'gmgnRemarkCache',
             'debotWalletRemark', 'debotWalletGroups', 'debotRespectSound', 'okxWalletRemark', 'okxWalletGroups', 'siteWalletCache',
-            'debotTwitterRemark'
+            'debotTwitterRemark', 'enableScrollTopButton'
         ], (result) => {
             const mappings = result.twitterAudioMappings || {};
             const customAudios = result.customAudios || {};
@@ -692,6 +693,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
                     chrome.storage.local.set({ enableOkx: false });
                 });
             }
+            if (els.scrollTopBtnToggle) els.scrollTopBtnToggle.checked = result.enableScrollTopButton !== false;
             if (els.debugLoggingToggle) {
                 els.debugLoggingToggle.checked = false;
                 if (result.debugLoggingEnabled === true) {
@@ -1395,6 +1397,7 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
                 if (key === 'enableOkx' && els.enableOkxToggle) els.enableOkxToggle.checked = saved;
                 if (key === 'isMasterEnabled' && els.masterToggle) els.masterToggle.checked = saved;
                 if (key === 'debugLoggingEnabled' && els.debugLoggingToggle) els.debugLoggingToggle.checked = saved;
+                if (key === 'enableScrollTopButton' && els.scrollTopBtnToggle) els.scrollTopBtnToggle.checked = saved;
                 if (typeof onToast === 'function') onToast(saved);
             });
         });
@@ -1405,6 +1408,13 @@ const OKX_ORIGIN = '*://web3.okx.com/*';
             showToast(on ? '监听已开启' : '监听已暂停');
         });
     });
+    if (els.scrollTopBtnToggle) {
+        els.scrollTopBtnToggle.addEventListener('change', (e) => {
+            persistBoolToggle('enableScrollTopButton', e.target.checked, (on) => {
+                showToast(on ? '回到顶部按钮已开启' : '回到顶部按钮已关闭');
+            });
+        });
+    }
     els.enableTwitterToggle.addEventListener('change', (e) => {
         persistBoolToggle('enableTwitter', e.target.checked, (on) => {
             showToast(on ? '推特监控已开启' : '推特监控已关闭');
