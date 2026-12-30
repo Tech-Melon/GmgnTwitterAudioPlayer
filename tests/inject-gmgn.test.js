@@ -15,7 +15,9 @@ class FakeWebSocket {
         (this.listeners[type] || (this.listeners[type] = [])).push(listener);
     }
 
-    send() {}
+    send(data) {
+        (this.sent || (this.sent = [])).push(data);
+    }
 
     emit(data) {
         (this.listeners.message || []).forEach((listener) => listener({ data }));
@@ -48,9 +50,11 @@ function createFakeXhrClass() {
     return FakeXMLHttpRequest;
 }
 
-function loadInject() {
+function loadInject(extraGlobals = {}) {
     const events = [];
+    const windowListeners = {};
     const context = {
+        ...extraGlobals,
         WebSocket: FakeWebSocket,
         XMLHttpRequest: createFakeXhrClass(),
         CustomEvent: class {
@@ -62,9 +66,12 @@ function loadInject() {
         URL,
         location: { href: 'https://gmgn.ai/monitor?chain=sol' },
         console: { log() {}, warn() {}, error() {} },
-        addEventListener() {},
+        addEventListener(type, listener) {
+            (windowListeners[type] || (windowListeners[type] = [])).push(listener);
+        },
         dispatchEvent(event) {
             events.push(event);
+            (windowListeners[event.type] || []).forEach((listener) => listener(event));
             return true;
         }
     };
@@ -76,6 +83,24 @@ function loadInject() {
     const ws = new context.WebSocket('wss://ws.gmgn.ai/rrs_ws?device_id=x');
     return { ws, events, context };
 }
+
+test('keepalive uses the current GMGN heartbeat format and only fires when the page is idle', () => {
+    const { ws, context } = loadInject();
+    // 服务端心跳回包（新格式 channel=heartbeat）即标记为推送连接
+    ws.emit('{"channel":"heartbeat","conn_id":"c","data":[{"server_ts":1,"client_ts":1}]}');
+    context.dispatchEvent(new context.CustomEvent('GMGN_WS_KEEPALIVE'));
+    assert.equal(ws.sent.length, 1);
+    const frame = JSON.parse(ws.sent[0]);
+    assert.equal(frame.action, 'heartbeat');
+    assert.equal(typeof frame.client_ts, 'number');
+    assert.equal(typeof frame.srv_ts, 'number');
+    assert.equal(frame.channel, undefined);
+
+    // 页面刚发过协议帧：不代发，避免与 GMGN 自带 5s 心跳撞车
+    ws.send('{"action":"heartbeat","client_ts":2,"srv_ts":2}');
+    context.dispatchEvent(new context.CustomEvent('GMGN_WS_KEEPALIVE'));
+    assert.equal(ws.sent.length, 2);
+});
 
 test('remark sniffer forwards GMGN remark traffic and ignores other XHR', () => {
     const { events, context } = loadInject();
@@ -181,4 +206,116 @@ test('wallet frames and non-prefixed frames still dispatch', () => {
     assert.equal(wallet[0].detail.item.bs, 'TOKEN');
     assert.equal(tweets.length, 1);
     assert.equal(tweets[0].detail.triggers[0].id, 'legacy');
+});
+
+test('non-playing tabs still dispatch filtered events (coordinator dedups across tabs)', () => {
+    const { ws, events, context } = loadInject();
+    context.dispatchEvent(new context.CustomEvent('GMGN_FILTER_SYNC', {
+        detail: { ready: true, roleKnown: true, isProcessor: false }
+    }));
+    ws.emit(JSON.stringify({
+        channel: 'following_wallet_activity',
+        data: [{ s: 'buy', n: 'sol', m: 'Maker1', bs: 'TOKEN', h: '0xf1', cnt: 'processed', cu: '12' }]
+    }));
+    ws.emit(tweetFrame({ i: 'follower-1', tw: 'tweet', u: { s: 'someone' } }));
+    assert.equal(events.filter((e) => e.type === 'GMGN_WALLET_MSG').length, 1);
+    assert.equal(events.filter((e) => e.type === 'TWITTER_WS_MSG_RECEIVED').length, 1);
+});
+
+function createSharedWorkerClass(created) {
+    return class FakeSharedWorker {
+        constructor(url, options) {
+            this.url = String(url);
+            this.options = options;
+            this.port = new EventTarget();
+            created.push(this);
+        }
+    };
+}
+
+function postToPort(worker, data) {
+    const event = new Event('message');
+    event.data = data;
+    worker.port.dispatchEvent(event);
+}
+
+test('SharedWorker ports of GMGN workers are tapped read-only; other workers are untouched', () => {
+    const created = [];
+    const { events, context } = loadInject({ SharedWorker: createSharedWorkerClass(created), EventTarget, Event });
+    const domain = new context.SharedWorker('/static/next_v1/_next/static/domain-workers/main-service.abc.js', { name: 'main-service' });
+    const plugin = new context.SharedWorker('https://gmgn.ai/static/next_v1/_next/static/workers/gmgn.401bc435.js', { name: 'x' });
+    const foreign = new context.SharedWorker('https://example.com/workers/other.js');
+    assert.equal(created.length, 3);
+    assert.equal(domain.options.name, 'main-service');
+
+    postToPort(domain, { k: 'app', m: { type: 'ws.data', channel: 'chain_stat', payload: [{ c: 'sol' }] } });
+    postToPort(domain, { k: 'app', m: { type: 'ws.data', channel: 'twitter_user_monitor_basic', payload: [{ i: 'sw-1', tw: 'tweet', u: { s: 'WorkerUser' } }] } });
+    postToPort(plugin, { type: 'message', pluginName: 'x', res: { channel: 'following_wallet_activity', data: [{ s: 'sell', n: 'bsc', m: '0xm', bs: 'B', h: '0xsw', cnt: 'confirm' }] } });
+    postToPort(foreign, { k: 'app', m: { type: 'ws.data', channel: 'twitter_user_monitor_basic', payload: [{ i: 'sw-2', tw: 'tweet', u: { s: 'nope' } }] } });
+
+    const tweets = events.filter((e) => e.type === 'TWITTER_WS_MSG_RECEIVED');
+    const wallets = events.filter((e) => e.type === 'GMGN_WALLET_MSG');
+    assert.equal(tweets.length, 1);
+    assert.equal(tweets[0].detail.triggers[0].id, 'workeruser');
+    assert.equal(wallets.length, 1);
+    assert.equal(wallets[0].detail.item.h, '0xsw');
+});
+
+test('same tweet arriving via WebSocket and SharedWorker is dispatched once', () => {
+    const created = [];
+    const { ws, events, context } = loadInject({ SharedWorker: createSharedWorkerClass(created), EventTarget, Event });
+    const worker = new context.SharedWorker('https://gmgn.ai/static/next_v1/_next/static/domain-workers/main-service.abc.js');
+    const item = { i: 'both-1', tw: 'tweet', u: { s: 'dual' } };
+    ws.emit(tweetFrame(item));
+    postToPort(worker, { k: 'app', m: { type: 'ws.data', channel: 'twitter_user_monitor_basic', payload: [item] } });
+    assert.equal(events.filter((e) => e.type === 'TWITTER_WS_MSG_RECEIVED').length, 1);
+});
+
+test('user-service decoded wallet items are mapped back to short fields', () => {
+    const created = [];
+    const { events, context } = loadInject({ SharedWorker: createSharedWorkerClass(created), EventTarget, Event });
+    const worker = new context.SharedWorker('https://gmgn.ai/static/next_v1/_next/static/domain-workers/user-service.937505b5535c31ea.js', { name: 'user-service' });
+    postToPort(worker, { k: 'app', m: { type: 'ws.data', channel: 'following_wallet_activity', payload: [
+        {
+            chain: 'bsc', commitment: 'confirm', side: 'sell', maker: '0xMaker', nick_name: 'Afeng',
+            timestamp: 1798612420, transaction_hash: '0xhash', token_address: '0xtok', base_address: '0xtok',
+            base_symbol: 'MOON', base_total_supply: 1000000000, token_create_time: 1798612376,
+            cost_usd: '253.2', amount_usd: '253.2', price_usd: '0.000018', is_open_or_close: 1,
+            id: 'MTQy', si: '1423', avatar: 'https://x/y.jpg'
+        },
+        { chain: 'bsc', commitment: 'processed', side: 'transferIn', maker: '0xMaker', transaction_hash: '0xt2' }
+    ] } });
+    const wallets = events.filter((e) => e.type === 'GMGN_WALLET_MSG');
+    assert.equal(wallets.length, 1);
+    assert.deepEqual({ ...wallets[0].detail.item }, {
+        s: 'sell', n: 'bsc', cnt: 'confirm', m: '0xMaker', h: '0xhash', bs: 'MOON', ba: '0xtok', a: '0xtok',
+        cu: '253.2', au: '253.2', pu: '0.000018', bts: 1000000000, bct: 1798612376, ts: 1798612420, ooc: 1,
+        id: 'MTQy', si: '1423', nm: 'Afeng'
+    });
+});
+
+test('x-monitor panel deltas: live "mine" items play, snapshots / stale / featured-only items do not', () => {
+    const created = [];
+    const { events, context } = loadInject({ SharedWorker: createSharedWorkerClass(created), EventTarget, Event });
+    const worker = new context.SharedWorker('https://gmgn.ai/static/next_v1/_next/static/domain-workers/x-monitor-service.91295e69a06479f6.js', { name: 'x-monitor-service' });
+    const now = Date.now();
+    const event = (id, tags, ts, handle = 'AncoBinance') => ({
+        key: id,
+        event: {
+            id, tw_type: 'reply', tw_timestamp: String(ts), tweet_id: `t-${id}`,
+            user: { screen_name: handle, name: 'Anco' }, user_tags: tags
+        }
+    });
+    const delta = (full, upserts) => ({ k: 'app', m: { type: 'xm.panelDelta', delta: { panelId: 'p', seq: 2, full, upserts } } });
+    postToPort(worker, delta(true, [event('snap', ['user'], now)]));
+    postToPort(worker, delta(false, [
+        event('live', ['kol', 'user'], now - 1000),
+        event('stale', ['user'], now - 10 * 60 * 1000),
+        event('featured', ['featured'], now)
+    ]));
+    postToPort(worker, delta(false, [event('live', ['kol', 'user'], now - 1000)]));
+
+    const tweets = events.filter((e) => e.type === 'TWITTER_WS_MSG_RECEIVED');
+    assert.equal(tweets.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(tweets[0].detail.triggers)), [{ id: 'ancobinance', tw: 'reply', name: 'Anco' }]);
 });

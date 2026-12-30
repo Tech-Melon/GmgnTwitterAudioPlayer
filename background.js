@@ -217,13 +217,176 @@ function storageSessionSet(value) {
     });
 }
 
+let coordinatorRestored = false;
 const coordinatorReady = storageSessionGet(COORDINATOR_STORAGE_KEY).then((result) => {
     eventCoordinator.restore(result[COORDINATOR_STORAGE_KEY]);
+    coordinatorRestored = true;
+    // SW 重启：当前 Processor 手里的冷却状态比快照新，不再下发旧快照覆盖它
+    runtimeStateDeliveredEpoch = eventCoordinator.processor ? eventCoordinator.processor.epoch : null;
     if (pruneIgnoredPendingWalletEvents() > 0) {
         return storageSessionSet({ [COORDINATOR_STORAGE_KEY]: eventCoordinator.snapshot() });
     }
     return undefined;
 });
+
+// 冷却状态（runtimeState）只在播放权交接时下发：同一 Processor 本地状态最新，
+// 每条事件都带上整张表只会徒增克隆成本，还可能用旧表覆盖本地新写入的冷却。
+let runtimeStateDeliveredEpoch = null;
+// 事件已成功投递给哪个 epoch 的 Processor：并发故障转移时，重放过的事件不再二次投递
+const deliveredEpochs = new Map();
+const DELIVERED_EPOCHS_MAX = 3000;
+// GMGN 页面主线程繁忙时单次往返可达数百毫秒；投递已不占串行链，超时放宽，减少误判失联
+const PROCESS_EVENT_TIMEOUT_MS = 3000;
+const PROCESS_EVENT_RETRY_TIMEOUT_MS = 6000;
+
+function rememberDelivered(eventId, epoch) {
+    deliveredEpochs.delete(eventId);
+    deliveredEpochs.set(eventId, epoch);
+    if (deliveredEpochs.size > DELIVERED_EPOCHS_MAX) {
+        const iter = deliveredEpochs.keys();
+        for (let i = 0; i < 1000; i++) deliveredEpochs.delete(iter.next().value);
+    }
+}
+
+function buildProcessEventMessage(processor, kind, eventId, payload, replayed = false) {
+    const message = {
+        type: 'GMGN_PROCESS_EVENT',
+        kind,
+        eventId,
+        payload,
+        processorEpoch: processor.epoch
+    };
+    if (replayed) message.replayed = true;
+    if (runtimeStateDeliveredEpoch !== processor.epoch && eventCoordinator.runtimeState) {
+        message.runtimeState = eventCoordinator.runtimeState;
+    }
+    return message;
+}
+
+async function sendProcessEvent(processor, kind, eventId, payload, replayed = false, timeoutMs = PROCESS_EVENT_TIMEOUT_MS) {
+    const response = await sendToMonitor(
+        processor,
+        buildProcessEventMessage(processor, kind, eventId, payload, replayed),
+        timeoutMs
+    );
+    if (response.ok) {
+        runtimeStateDeliveredEpoch = processor.epoch;
+        rememberDelivered(eventId, processor.epoch);
+    }
+    return response;
+}
+
+/** 回给上报 Tab 的角色信息按「此刻」的 Processor 计算（投递期间可能已换主） */
+function buildIngestResponse(source, extra = {}) {
+    const processor = eventCoordinator.processor;
+    const isProcessor = isProcessorRecord(source);
+    const response = {
+        ok: true,
+        ...extra,
+        isProcessor,
+        processorTabId: processor ? processor.tabId : null,
+        processorEpoch: processor ? processor.epoch : null
+    };
+    if (!isProcessor) response.not_processor = true;
+    return response;
+}
+
+/** 串行协调链：只保证去重登记与 Processor 指派的原子性 */
+function enqueueIngest(task) {
+    const run = ingestChain.then(task);
+    ingestChain = run.catch((error) => {
+        console.warn('[GMGN 盯盘伴侣] 事件协调异常:', error);
+    });
+    return run;
+}
+
+/** 协调结果可能带 deferred（链外投递中的 Promise），回给 Tab 前展开 */
+function resolveIngestResult(result) {
+    if (result && result.deferred && typeof result.deferred.then === 'function') {
+        return result.deferred.then(resolveIngestResult);
+    }
+    return result;
+}
+
+/**
+ * 投递给未变化的 Processor 时不占用串行链：链里只做去重登记，后续事件不必排队等
+ * 本次 Tab 往返（GMGN 页面主线程繁忙时单次可达数百毫秒，高峰期逐条累加就是播报延迟）。
+ * 同一 Tab 的 sendMessage 按发送顺序到达，processed/confirm 等阶段顺序不变。
+ * 投递失败：先 PING（同步应答）确认是否只是慢，慢就放宽超时重投一次；
+ * PING 也不通才排回链里故障转移，由其它存活 Tab（前台优先）接手并重放 pending。
+ */
+function deliverDeferred(processor, msg, source, extra = {}) {
+    const deferred = (async () => {
+        let response = await sendProcessEvent(processor, msg.kind, msg.eventId, msg.payload);
+        if (!response.ok && eventCoordinator.isProcessor(processor.tabId, processor.documentId, processor.epoch)) {
+            const ping = await sendToMonitor(processor, { type: 'GMGN_PROCESSOR_PING' }, 1500);
+            if (ping.ok) {
+                response = await sendProcessEvent(
+                    processor, msg.kind, msg.eventId, msg.payload, false, PROCESS_EVENT_RETRY_TIMEOUT_MS
+                );
+            }
+        }
+        if (response.ok) {
+            applyProcessorResponse(response, msg.eventId, msg.kind, msg.payload);
+            persistCoordinator();
+            return buildIngestResponse(source, extra);
+        }
+        console.warn('[GMGN 盯盘伴侣] 投递 Processor 失败，切换播放 Tab:', response.error);
+        return enqueueIngest(() => recoverFailedDelivery(msg, source, processor)).then(resolveIngestResult);
+    })();
+    return { deferred };
+}
+
+async function recoverFailedDelivery(msg, source, failed) {
+    if (eventCoordinator.isCompleted(msg.eventId, msg.kind)) return buildIngestResponse(source, { duplicate: true });
+    const current = eventCoordinator.processor;
+    if (current && current.tabId === failed.tabId && current.epoch === failed.epoch) {
+        monitorTabs.delete(failed.tabId);
+        eventCoordinator.clearProcessor(failed.tabId, failed.documentId);
+    } else if (current && deliveredEpochs.get(msg.eventId) === current.epoch) {
+        // 其它事件的故障转移已把本事件重放给了新 Processor
+        return buildIngestResponse(source);
+    }
+    if (!eventCoordinator.isPending(msg.eventId, msg.kind)) {
+        eventCoordinator.markPending(msg.eventId, msg.kind, msg.payload);
+    }
+    return dispatchToCandidates(msg, source);
+}
+
+/**
+ * 多开时每个 Tab 都会上报同一事件：已登记（pending/完成/推特语义重复）的副本
+ * 直接在消息入口返回，不进入串行协调链，避免 N 倍副本排队拖慢首发事件。
+ */
+function fastDuplicateResponse(msg, sender) {
+    if (!coordinatorRestored || !msg || !msg.eventId) return null;
+    if (msg.kind !== 'twitter' && msg.kind !== 'wallet') return null;
+    const pending = eventCoordinator.isPending(msg.eventId, msg.kind);
+    const seen = pending || eventCoordinator.hasSeen(msg.eventId, msg.kind);
+    const semantic = seen ? null : findTwitterSemanticDuplicate(msg);
+    if (!seen && !semantic) return null;
+    if (semantic) {
+        eventCoordinator.markSeen(msg.eventId, 'twitter');
+        persistCoordinator();
+    }
+    const tabId = sender && sender.tab ? sender.tab.id : null;
+    const record = Number.isInteger(tabId) ? monitorTabs.get(tabId) : null;
+    if (record) record.lastSeenAt = Date.now();
+    const processor = eventCoordinator.processor;
+    const isProcessor = !!(processor && Number.isInteger(tabId) && isSameMonitor({
+        tabId,
+        documentId: sender.documentId || null
+    }, processor));
+    const response = {
+        ok: true,
+        duplicate: true,
+        isProcessor,
+        processorEpoch: isProcessor ? processor.epoch : null,
+        processorTabId: processor ? processor.tabId : null
+    };
+    if (pending) response.pending = true;
+    if (semantic) response.semanticDuplicateOf = semantic.eventId;
+    return response;
+}
 
 function flushCoordinatorState() {
     if (!persistDirty) return persistChain;
@@ -416,10 +579,15 @@ function isSameMonitor(record, processor) {
 
 async function routeMonitorEvent(msg, sender) {
     await coordinatorReady;
-    // 先登记存活，再判定是否允许上报。有存活 Processor 时，其它 Tab 直接静默丢弃，
-    // 避免 N 开标签把协调链打成 N 倍洪峰（历史诊断：99% 事件被 3 Tab 同时上报）。
+    // 先登记存活。所有 Tab 都会上报，重复副本已在消息入口按 eventId 直接返回；
+    // 这里沿用心跳记下的可见性/资格，避免上报把后台 Tab 误记成前台，影响故障转移排序。
+    const known = sender && sender.tab ? monitorTabs.get(sender.tab.id) : null;
+    const knownState = {
+        visible: known ? known.visible === true : true,
+        processorEligible: known ? known.processorEligible !== false : true
+    };
     const softRegistration = registerMonitor(sender, {
-        visible: true,
+        ...knownState,
         preferProcessor: false,
         allowStaleTakeover: false
     });
@@ -427,9 +595,8 @@ async function routeMonitorEvent(msg, sender) {
     const source = softRegistration.record;
     const liveProcessor = hasLiveProcessor() ? eventCoordinator.processor : null;
     if (liveProcessor && !isSameMonitor(source, liveProcessor)) {
-        // 只有「自认为是 Processor」的 Tab 才会上报（MAIN 层已丢弃其它 Tab），
-        // 因此这里只会出现在播放权刚切换的几十毫秒窗口：旧 Processor 还在报、新 Processor 的 inject 还没放行。
-        // 旧逻辑直接丢弃 → 两边都不处理 = 漏播；现改为按 eventId 去重后转交当前 Processor。
+        // 非播放 Tab 先收到的事件（各 Tab 订阅链不同、播放 Tab 卡顿/冻结时常见）：
+        // 按 eventId 登记后转交当前 Processor；转交失败则由上报 Tab 接手。
         const notProcessor = {
             ok: true,
             not_processor: true,
@@ -447,28 +614,13 @@ async function routeMonitorEvent(msg, sender) {
         eventCoordinator.markPending(msg.eventId, msg.kind, msg.payload);
         rememberTwitterSemantic(msg);
         persistCoordinator();
-        const response = await sendToMonitor(liveProcessor, {
-            type: 'GMGN_PROCESS_EVENT',
-            kind: msg.kind,
-            eventId: msg.eventId,
-            payload: msg.payload,
-            processorEpoch: liveProcessor.epoch,
-            runtimeState: eventCoordinator.runtimeState
-        });
-        if (response.ok) {
-            applyProcessorResponse(response, msg.eventId, msg.kind, msg.payload);
-        } else {
-            // 保留 pending：Processor 失联时会在故障转移中重放
-            console.warn('[GMGN 盯盘伴侣] 转交 Processor 失败:', response.error);
-        }
-        persistCoordinator();
-        return { ...notProcessor, forwarded: response.ok === true };
+        return deliverDeferred(liveProcessor, msg, source, { forwarded: true });
     }
 
     const registration = liveProcessor
         ? softRegistration
         : registerMonitor(sender, {
-            visible: true,
+            ...knownState,
             preferProcessor: false,
             // 无存活 Processor：上报方顺势接管，避免全站静音
             allowStaleTakeover: true
@@ -500,6 +652,10 @@ async function routeMonitorEvent(msg, sender) {
 
     if (eventCoordinator.isPending(msg.eventId, msg.kind)) {
         const currentProcessor = eventCoordinator.processor;
+        // Processor 自己报来的副本：它显然还活着，不必 ping
+        if (currentProcessor && isSameMonitor(source, currentProcessor)) {
+            return { ok: true, duplicate: true, pending: true };
+        }
         if (currentProcessor) {
             const ping = await sendToMonitor(currentProcessor, { type: 'GMGN_PROCESSOR_PING' }, 5000);
             if (ping.ok) return { ok: true, duplicate: true, pending: true };
@@ -516,18 +672,25 @@ async function routeMonitorEvent(msg, sender) {
         persistCoordinator();
     }
 
+    return dispatchToCandidates(msg, source);
+}
+
+/** 按「当前 Processor → 上报方 → 其它存活 Tab」顺序派发，首个应答成功者即为 Processor */
+async function dispatchToCandidates(msg, source) {
     const candidates = [];
     const current = eventCoordinator.processor;
     if (current) candidates.push(current);
-    if (!current || current.tabId !== source.tabId || current.documentId !== source.documentId) {
-        candidates.push(source);
-    }
-    for (const record of monitorTabs.values()) {
-        if (!candidates.some((candidate) => candidate.tabId === record.tabId && candidate.documentId === record.documentId)) {
-            candidates.push(record);
-        }
-    }
+    const sameRecord = (left, right) => left.tabId === right.tabId && left.documentId === right.documentId;
+    const others = Array.from(monitorTabs.values());
+    if (!others.some((record) => sameRecord(record, source))) others.push(source);
+    others
+        .sort((left, right) => (Number(right.visible === true) - Number(left.visible === true))
+            || (Number(sameRecord(right, source)) - Number(sameRecord(left, source))))
+        .forEach((record) => {
+            if (!candidates.some((candidate) => sameRecord(candidate, record))) candidates.push(record);
+        });
 
+    let roleChanged = false;
     for (const candidate of candidates) {
         if (eventCoordinator.isCompleted(msg.eventId, msg.kind)) {
             persistCoordinator();
@@ -540,6 +703,7 @@ async function routeMonitorEvent(msg, sender) {
             || previousProcessor.documentId !== processor.documentId;
 
         if (processorChanged) {
+            roleChanged = true;
             const replayed = await replayPendingEvents(processor, msg.eventId);
             if (!replayed) {
                 monitorTabs.delete(candidate.tabId);
@@ -548,23 +712,14 @@ async function routeMonitorEvent(msg, sender) {
             }
         }
 
-        const response = await sendToMonitor(processor, {
-            type: 'GMGN_PROCESS_EVENT',
-            kind: msg.kind,
-            eventId: msg.eventId,
-            payload: msg.payload,
-            processorEpoch: processor.epoch,
-            runtimeState: eventCoordinator.runtimeState
-        });
+        // 常见路径：Processor 未变化 → 投递不占串行链，失败再排回链里故障转移
+        if (!roleChanged) return deliverDeferred(processor, msg, source);
+        const response = await sendProcessEvent(processor, msg.kind, msg.eventId, msg.payload);
         if (response.ok) {
             applyProcessorResponse(response, msg.eventId, msg.kind, msg.payload);
             persistCoordinator();
-            return {
-                ok: true,
-                processorTabId: processor.tabId,
-                processorEpoch: processor.epoch,
-                isProcessor: isProcessorRecord(source)
-            };
+            broadcastProcessorRoles();
+            return buildIngestResponse(source);
         }
         monitorTabs.delete(candidate.tabId);
         eventCoordinator.clearProcessor(candidate.tabId, candidate.documentId);
@@ -593,15 +748,7 @@ async function replayPendingEvents(processor, excludeEventId = null) {
         if (pending.eventId === excludeEventId) continue;
         // 已送入 Offscreen 的事件无论哪个 Tab 是 Processor 都会播完，重放必然双播
         if (pending.dispatchedBy) continue;
-        const response = await sendToMonitor(processor, {
-            type: 'GMGN_PROCESS_EVENT',
-            kind: pending.kind,
-            eventId: pending.eventId,
-            payload: pending.payload,
-            processorEpoch: processor.epoch,
-            runtimeState: eventCoordinator.runtimeState,
-            replayed: true
-        });
+        const response = await sendProcessEvent(processor, pending.kind, pending.eventId, pending.payload, true);
         if (!response.ok) return false;
         applyProcessorResponse(response, pending.eventId, pending.kind, pending.payload, true);
     }
@@ -934,11 +1081,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             sendResponse({ ok: true, ignored: true });
             return false;
         }
-        const task = ingestChain.then(() => routeMonitorEvent(msg, sender));
-        ingestChain = task.catch((error) => {
-            console.warn('[GMGN 盯盘伴侣] 事件协调异常:', error);
-        });
-        task.then(sendResponse).catch((error) => {
+        const duplicate = fastDuplicateResponse(msg, sender);
+        if (duplicate) {
+            sendResponse(duplicate);
+            return false;
+        }
+        enqueueIngest(() => routeMonitorEvent(msg, sender))
+            .then(resolveIngestResult)
+            .then(sendResponse)
+            .catch((error) => {
+                sendResponse({ ok: false, error: String(error && error.message ? error.message : error) });
+            });
+        return true;
+    }
+
+    if (msg.type === 'GMGN_RUNTIME_STATE') {
+        coordinatorReady.then(() => {
+            const authorized = sender.tab && eventCoordinator.isProcessor(
+                sender.tab.id,
+                sender.documentId || null,
+                msg.processorEpoch
+            );
+            if (!authorized) {
+                sendResponse({ ok: false, error: 'stale_processor' });
+                return;
+            }
+            eventCoordinator.setRuntimeState(msg.runtimeState);
+            persistCoordinator();
+            sendResponse({ ok: true });
+        }).catch((error) => {
             sendResponse({ ok: false, error: String(error && error.message ? error.message : error) });
         });
         return true;
@@ -1001,15 +1172,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                 }
                 // 播放失败 = 并未真正播完，撤销已开播登记，允许重试与后续重放
                 eventCoordinator.clearDispatched(eventId);
-                const response = await sendToMonitor(processor, {
-                    type: 'GMGN_PROCESS_EVENT',
-                    kind: pending.kind,
-                    eventId,
-                    payload: pending.payload,
-                    processorEpoch: processor.epoch,
-                    runtimeState: eventCoordinator.runtimeState,
-                    replayed: true
-                });
+                const response = await sendProcessEvent(processor, pending.kind, eventId, pending.payload, true);
                 if (response.ok) {
                     applyProcessorResponse(response, eventId, pending.kind, pending.payload, true);
                     retried.push(eventId);

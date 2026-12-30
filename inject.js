@@ -17,10 +17,9 @@
     }
     const OriginalWebSocket = window.__GMGN_ORIGINAL_WS;
 
-    const PROTECTED_CHANNELS = new Set([
-        'twitter_user_monitor_basic',
-        'following_wallet_activity'
-    ]);
+    const TWITTER_CHANNEL = 'twitter_user_monitor_basic';
+    const WALLET_CHANNEL = 'following_wallet_activity';
+    const PROTECTED_CHANNELS = new Set([TWITTER_CHANNEL, WALLET_CHANNEL]);
 
     // ════════════════════════════════════════════════════════
     // 🫀 WSS 保活与健康监测
@@ -34,38 +33,52 @@
     const WS_DISCONNECT_ALERT_MS = 60000;  // 无存活推送连接超过 1 分钟判定异常
     const WS_SILENT_ALERT_MS = 90000;      // 连接看似存活但 90s 无任何帧判定僵死
     const KEEPALIVE_IDLE_MS = 12000;       // 覆盖主通道 5s / 账号通道 10s 心跳
+    // 健康监测只看「监控路由」连接（承载推特/钱包订阅的那条，目前是 v2/ws）。
+    // trs_ws 等行情连接每秒上百帧，若计入会掩盖 v2/ws 已僵死的情况。
     const wsHealth = {
-        everEligible: false,
-        lastEligibleOpenAt: 0,
+        everRoute: false,
+        lastRouteOpenAt: 0,
         lastFrameAt: 0,
         unhealthy: false
     };
 
-    /** 标记该 socket 为「用户推送连接」（订阅/心跳协议帧或监控频道消息出现过） */
+    /** 标记该 socket 需要代发心跳（页面在上面发过协议帧，或收到过心跳回包） */
     function markSocketKeepaliveEligible(ws) {
-        if (ws.__gmgnKeepaliveEligible) return;
         ws.__gmgnKeepaliveEligible = true;
-        const now = Date.now();
-        wsHealth.everEligible = true;
-        if (!wsHealth.lastEligibleOpenAt) wsHealth.lastEligibleOpenAt = now;
-        if (!wsHealth.lastFrameAt) wsHealth.lastFrameAt = now;
     }
 
+    /** 标记该 socket 为监控路由：页面在上面订阅了推特/钱包频道，或收到过这两个频道的帧 */
+    function markSocketMonitorRoute(ws) {
+        if (ws.__gmgnMonitorRoute) return;
+        ws.__gmgnMonitorRoute = true;
+        ws.__gmgnKeepaliveEligible = true;
+        const now = Date.now();
+        wsHealth.everRoute = true;
+        if (!wsHealth.lastRouteOpenAt) wsHealth.lastRouteOpenAt = now;
+        if (!wsHealth.lastFrameAt) wsHealth.lastFrameAt = now;
+        debugLog('🧭 [GMGN 盯盘伴侣 - Inject] 推特/钱包推送走这条连接:', String(ws.url || '').split('?')[0]);
+    }
+
+    // 与 GMGN 页面当前心跳同格式（2026-12 实测 v2/ws、rrs_ws）：
+    // ↑ {"action":"heartbeat","client_ts":..,"srv_ts":..}  ↓ {"channel":"heartbeat",...}
+    // 旧格式 {channel:'ping',data:{client_ts}} 服务端仍回包但 client_ts=0，不再使用。
     function buildKeepaliveFrame() {
-        return JSON.stringify({
-            action: 'heartbeat',
-            channel: 'ping',
-            data: { client_ts: Date.now() }
-        });
+        const now = Date.now();
+        return JSON.stringify({ action: 'heartbeat', client_ts: now, srv_ts: now });
+    }
+
+    function isHeartbeatReplyFrame(frameChannel, raw) {
+        if (frameChannel !== null) return frameChannel === 'heartbeat' || frameChannel === 'pong';
+        return raw.indexOf('"channel":"heartbeat"') !== -1 || raw.indexOf('"channel":"pong"') !== -1;
     }
 
     window.addEventListener('GMGN_WS_KEEPALIVE', function () {
         if (window.__GMGN_AUDIO_INJECT_GENERATION !== injectionGeneration) return;
         const now = Date.now();
-        let openEligible = 0;
+        let openRoute = 0;
         monitoredSockets.forEach(function (ws) {
             if (ws.readyState === 1 && ws.__gmgnKeepaliveEligible) {
-                openEligible += 1;
+                if (ws.__gmgnMonitorRoute) openRoute += 1;
                 const lastPageSendAt = ws.__gmgnLastPageSendAt || 0;
                 if (lastPageSendAt && (now - lastPageSendAt) < KEEPALIVE_IDLE_MS) return;
                 try {
@@ -77,15 +90,19 @@
                 monitoredSockets.delete(ws);
             }
         });
-        if (openEligible > 0) wsHealth.lastEligibleOpenAt = now;
+        if (openRoute > 0) wsHealth.lastRouteOpenAt = now;
 
-        const disconnectedTooLong = openEligible === 0
-            && wsHealth.lastEligibleOpenAt > 0
-            && (now - wsHealth.lastEligibleOpenAt) > WS_DISCONNECT_ALERT_MS;
-        const silentTooLong = openEligible > 0
+        const disconnectedTooLong = openRoute === 0
+            && wsHealth.lastRouteOpenAt > 0
+            && (now - wsHealth.lastRouteOpenAt) > WS_DISCONNECT_ALERT_MS;
+        const silentTooLong = openRoute > 0
             && wsHealth.lastFrameAt > 0
             && (now - wsHealth.lastFrameAt) > WS_SILENT_ALERT_MS;
-        const unhealthy = wsHealth.everEligible && (disconnectedTooLong || silentTooLong);
+        // 推特/钱包改由 SharedWorker 送达时（GMGN 新版 / 主线程↔Worker 切换），页面连接断开不算异常；
+        // Worker 内的连接由 GMGN 自己重连，这里无法也无需判定
+        const workerRouteActive = transportStats.lastWorkerMonitorAt > 0
+            && (now - transportStats.lastWorkerMonitorAt) < WS_SILENT_ALERT_MS * 10;
+        const unhealthy = wsHealth.everRoute && !workerRouteActive && (disconnectedTooLong || silentTooLong);
         if (unhealthy !== wsHealth.unhealthy) {
             wsHealth.unhealthy = unhealthy;
             window.dispatchEvent(new CustomEvent('GMGN_WS_STATUS', {
@@ -337,8 +354,149 @@
         return raw.indexOf('"s":"buy"') !== -1
             || raw.indexOf('"s":"sell"') !== -1
             || raw.indexOf('"s": "buy"') !== -1
-            || raw.indexOf('"s": "sell"') !== -1;
+            || raw.indexOf('"s": "sell"') !== -1
+            || raw.indexOf('"side":"buy"') !== -1
+            || raw.indexOf('"side":"sell"') !== -1;
     }
+
+    function sniffMonitorChannel(raw) {
+        if (raw.includes(TWITTER_CHANNEL)) return TWITTER_CHANNEL;
+        if (raw.includes(WALLET_CHANNEL)) return WALLET_CHANNEL;
+        return null;
+    }
+
+    function isMonitorChannelEnabled(channel) {
+        if (!window.__GMGN_AUDIO_ENABLED || window.__GMGN_ENABLE_GMGN === false) return false;
+        if (channel === TWITTER_CHANNEL) return window.__GMGN_ENABLE_TWITTER !== false;
+        if (channel === WALLET_CHANNEL) return window.__GMGN_ENABLE_WALLET !== false;
+        return false;
+    }
+
+    /** 解析监控频道帧，返回 data 数组；兼容纯 JSON / 数字前缀帧 / Socket.IO 数组帧 */
+    function parseFrameData(raw, prefixed, channel) {
+        try {
+            const payloadStr = prefixed ? raw : raw.replace(/^\d+/, '');
+            if (!payloadStr) return null;
+            let parsed = JSON.parse(payloadStr);
+            if (Array.isArray(parsed) && parsed.length >= 2) parsed = parsed[1];
+            if (typeof parsed === 'string') parsed = JSON.parse(parsed);
+            if (parsed && parsed.channel === channel && Array.isArray(parsed.data)) return parsed.data;
+        } catch (error) {
+            console.error('❌ [GMGN 盯盘伴侣 - Inject] 数据解析异常:', error);
+        }
+        return null;
+    }
+
+    function dispatchTwitterItems(items, receivedAt) {
+        const freshItems = items.filter((tweetData) => (
+            tweetData && claimTwitterItem(tweetData, receivedAt)
+        ));
+        if (freshItems.length === 0) return;
+        const api = window.GmgnTwitterEvent;
+        const triggersMap = new Map();
+        freshItems.forEach((tweetData) => {
+            if (!tweetData.u || !tweetData.u.s) return;
+            const twitterId = api && typeof api.normalizeHandle === 'function'
+                ? api.normalizeHandle(tweetData.u.s)
+                : String(tweetData.u.s).trim().replace(/^@+/, '').toLowerCase();
+            if (!twitterId) return;
+            triggersMap.set(twitterId, {
+                actionType: tweetData.tw || 'unknown',
+                displayName: tweetData.u.n || twitterId
+            });
+        });
+        if (triggersMap.size === 0) return;
+        const triggersArray = Array.from(triggersMap).map(([id, data]) => ({
+            id,
+            tw: data.actionType,
+            name: data.displayName
+        }));
+        window.dispatchEvent(new CustomEvent('TWITTER_WS_MSG_RECEIVED', {
+            detail: {
+                triggers: triggersArray,
+                eventId: api
+                    ? api.buildEventId(freshItems)
+                    : `twitter_${hashWsPayload(JSON.stringify(freshItems))}`,
+                semanticKey: api
+                    ? api.buildSemanticKey(triggersArray)
+                    : `twitter_semantic_${hashWsPayload(JSON.stringify(triggersArray))}`
+            }
+        }));
+    }
+
+    function dispatchWalletItems(items, receivedAt) {
+        items.forEach((rawItem) => {
+            const item = normalizeWalletItem(rawItem);
+            if (shouldDropWalletItem(item)) return;
+            const slim = slimWalletItem(item);
+            if (!slim) return;
+            window.dispatchEvent(new CustomEvent('GMGN_WALLET_MSG', {
+                detail: {
+                    __gmgnWalletEnvelope: true,
+                    item: slim,
+                    wssReceivedAt: receivedAt
+                }
+            }));
+        });
+    }
+
+    /**
+     * 推特/钱包数据统一入口：WebSocket 帧与 SharedWorker 端口消息都走这里。
+     * 每个 Tab 都上报（规则过滤后的少量事件），由 SW 协调器按 eventId 去重，
+     * 播放 Tab 卡住/冻结/订阅的链不同也不会整体漏播。
+     */
+    function processMonitorData(channel, data, receivedAt, transport) {
+        const counter = transport === 'worker' ? transportStats.workerFrames : transportStats.wsFrames;
+        const key = channel === TWITTER_CHANNEL ? 'twitter' : 'wallet';
+        counter[key] += 1;
+        transportStats.lastMonitorFrameAt = receivedAt;
+        if (transport === 'worker') transportStats.lastWorkerMonitorAt = receivedAt;
+        if (channel === TWITTER_CHANNEL) dispatchTwitterItems(data, receivedAt);
+        else if (channel === WALLET_CHANNEL) dispatchWalletItems(data, receivedAt);
+    }
+
+    // 用户排障：GMGN 页面 Console 执行 __GMGN_AUDIO_DIAG() 查看推送走哪条路由、各收到多少帧
+    const transportStats = {
+        wsFrames: { twitter: 0, wallet: 0 },
+        workerFrames: { twitter: 0, wallet: 0 },
+        workerChannels: {},
+        workerSamples: {},
+        tappedWorkers: [],
+        lastMonitorFrameAt: 0,
+        lastWorkerMonitorAt: 0
+    };
+    window.__GMGN_AUDIO_DIAG = function () {
+        const sockets = [];
+        monitoredSockets.forEach((ws) => {
+            sockets.push({
+                url: String(ws.url || '').split('?')[0],
+                readyState: ws.readyState,
+                monitorRoute: ws.__gmgnMonitorRoute === true,
+                keepalive: ws.__gmgnKeepaliveEligible === true
+            });
+        });
+        const now = Date.now();
+        return {
+            generation: injectionGeneration,
+            sockets,
+            wsFrames: { ...transportStats.wsFrames },
+            workerFrames: { ...transportStats.workerFrames },
+            workerChannels: { ...transportStats.workerChannels },
+            workerSamples: { ...transportStats.workerSamples },
+            tappedWorkers: transportStats.tappedWorkers.slice(),
+            lastMonitorFrameAgoMs: transportStats.lastMonitorFrameAt ? now - transportStats.lastMonitorFrameAt : null,
+            lastRouteFrameAgoMs: wsHealth.lastFrameAt ? now - wsHealth.lastFrameAt : null,
+            pushHealthy: !wsHealth.unhealthy,
+            enabled: {
+                master: window.__GMGN_AUDIO_ENABLED,
+                gmgn: window.__GMGN_ENABLE_GMGN,
+                twitter: window.__GMGN_ENABLE_TWITTER,
+                wallet: window.__GMGN_ENABLE_WALLET
+            },
+            filterReady: !!(window.__GMGN_FILTER && window.__GMGN_FILTER.ready),
+            isProcessor: !!(window.__GMGN_FILTER && window.__GMGN_FILTER.isProcessor)
+        };
+    };
 
     window.WebSocket = function (url, protocols) {
         const monitorThisSocket = isGmgnMonitorWsUrl(url);
@@ -364,7 +522,9 @@
                 debugLog(`🚫 [GMGN 盯盘伴侣 - Inject] 已拦截 WSS 订阅: ${channel}`);
                 return;
             }
-            // 页面发出 subscribe/heartbeat 协议帧 → 该 socket 是用户推送连接。
+            // 页面在这条连接上订阅推特/钱包 → 记为监控路由
+            if (channel && PROTECTED_CHANNELS.has(channel)) markSocketMonitorRoute(ws);
+            // 页面发出 subscribe/heartbeat 协议帧 → 该 socket 需要代发心跳。
             // lastPageSendAt 只记页面出站（本包装器），代发走 originalSend 不会更新。
             if (typeof data === 'string' && data.indexOf('"action":') !== -1) {
                 ws.__gmgnLastPageSendAt = Date.now();
@@ -375,112 +535,24 @@
 
         ws.addEventListener('message', function (event) {
             if (window.__GMGN_AUDIO_INJECT_GENERATION !== injectionGeneration) return;
-            const wssReceivedAt = Date.now();
             const raw = event.data;
             if (typeof raw !== 'string') return;
-            // 前缀命中时只看频道名；否则（非标准帧）回退全文匹配
+            const receivedAt = Date.now();
+            // 前缀命中时 O(1) 读出频道名；非标准帧才回退全文匹配
             const frameChannel = readFrameChannel(raw);
-            const isTwitter = frameChannel !== null
-                ? frameChannel === 'twitter_user_monitor_basic'
-                : raw.includes('twitter_user_monitor_basic');
-            const isWallet = frameChannel !== null
-                ? frameChannel === 'following_wallet_activity'
-                : raw.includes('following_wallet_activity');
+            const channel = frameChannel !== null ? frameChannel : sniffMonitorChannel(raw);
+            const monitored = channel !== null && PROTECTED_CHANNELS.has(channel);
             // 健康记录须先于任何开关过滤：即便播报被关闭也要维持保活监测
-            if (!ws.__gmgnKeepaliveEligible && (
-                isTwitter
-                || isWallet
-                || (frameChannel !== null
-                    ? frameChannel === 'pong'
-                    : raw.indexOf('"channel":"pong"') !== -1)
-            )) {
+            if (monitored) markSocketMonitorRoute(ws);
+            else if (!ws.__gmgnKeepaliveEligible && isHeartbeatReplyFrame(frameChannel, raw)) {
                 markSocketKeepaliveEligible(ws);
             }
-            if (ws.__gmgnKeepaliveEligible) wsHealth.lastFrameAt = wssReceivedAt;
-            if (!window.__GMGN_AUDIO_ENABLED) return;
-            if (window.__GMGN_ENABLE_GMGN === false) return;
-
-            // 非 Processor Tab：MAIN 世界直接丢弃，避免 N 倍 CustomEvent + content 处理
-            // roleKnown 之前不按角色丢弃，避免注册完成前的启动空窗漏报
-            const filter = window.__GMGN_FILTER;
-            if (filter
-                && filter.ready === true
-                && filter.roleKnown === true
-                && filter.isProcessor !== true) return;
-
-            if (!isTwitter && !isWallet) return;
-            if (isTwitter && !window.__GMGN_ENABLE_TWITTER) return;
-            if (isWallet && !window.__GMGN_ENABLE_WALLET) return;
-            if (isWallet && !looksLikeWalletTrade(raw)) return;
-
-            try {
-                let payloadStr = frameChannel !== null ? raw : raw.replace(/^\d+/, '');
-                if (!payloadStr) return;
-                let parsed = JSON.parse(payloadStr);
-
-                if (Array.isArray(parsed) && parsed.length >= 2) parsed = parsed[1];
-                if (typeof parsed === 'string') parsed = JSON.parse(parsed);
-
-                if (parsed && parsed.channel === 'twitter_user_monitor_basic' && parsed.data && Array.isArray(parsed.data)) {
-                    if (!window.__GMGN_ENABLE_TWITTER) return;
-
-                    const triggersMap = new Map();
-                    const freshItems = parsed.data.filter((tweetData) => (
-                        tweetData && claimTwitterItem(tweetData, wssReceivedAt)
-                    ));
-                    if (freshItems.length === 0) return;
-                    freshItems.forEach((tweetData) => {
-                        const actionType = tweetData.tw || 'unknown';
-                        if (tweetData.u && tweetData.u.s) {
-                            const twitterId = window.GmgnTwitterEvent
-                                && typeof window.GmgnTwitterEvent.normalizeHandle === 'function'
-                                ? window.GmgnTwitterEvent.normalizeHandle(tweetData.u.s)
-                                : String(tweetData.u.s).trim().replace(/^@+/, '').toLowerCase();
-                            if (!twitterId) return;
-                            triggersMap.set(twitterId, {
-                                actionType,
-                                displayName: tweetData.u.n || twitterId
-                            });
-                        }
-                    });
-
-                    if (triggersMap.size > 0) {
-                        const triggersArray = Array.from(triggersMap).map(([id, data]) => ({
-                            id,
-                            tw: data.actionType,
-                            name: data.displayName
-                        }));
-
-                        window.dispatchEvent(new CustomEvent('TWITTER_WS_MSG_RECEIVED', {
-                            detail: {
-                                triggers: triggersArray,
-                                eventId: window.GmgnTwitterEvent
-                                    ? window.GmgnTwitterEvent.buildEventId(freshItems)
-                                    : `twitter_${hashWsPayload(JSON.stringify(freshItems))}`,
-                                semanticKey: window.GmgnTwitterEvent
-                                    ? window.GmgnTwitterEvent.buildSemanticKey(triggersArray)
-                                    : `twitter_semantic_${hashWsPayload(JSON.stringify(triggersArray))}`
-                            }
-                        }));
-                    }
-                } else if (parsed && parsed.channel === 'following_wallet_activity' && parsed.data && Array.isArray(parsed.data)) {
-                    if (!window.__GMGN_ENABLE_WALLET) return;
-                    parsed.data.forEach((item) => {
-                        if (shouldDropWalletItem(item)) return;
-                        const slim = slimWalletItem(item);
-                        if (!slim) return;
-                        window.dispatchEvent(new CustomEvent('GMGN_WALLET_MSG', {
-                            detail: {
-                                __gmgnWalletEnvelope: true,
-                                item: slim,
-                                wssReceivedAt
-                            }
-                        }));
-                    });
-                }
-            } catch (error) {
-                console.error('❌ [GMGN 盯盘伴侣 - Inject] 数据解析异常:', error);
-            }
+            if (ws.__gmgnMonitorRoute) wsHealth.lastFrameAt = receivedAt;
+            // 其它频道（行情/翻译/热搜，占绝大多数）到此为止，不做任何解析
+            if (!monitored || !isMonitorChannelEnabled(channel)) return;
+            if (channel === WALLET_CHANNEL && !looksLikeWalletTrade(raw)) return;
+            const data = parseFrameData(raw, frameChannel !== null, channel);
+            if (data) processMonitorData(channel, data, receivedAt, 'ws');
         });
 
         return ws;
@@ -491,6 +563,182 @@
             window.WebSocket[k] = OriginalWebSocket[k];
         } catch (e) { /* ignore */ }
     });
+
+    // ════════════════════════════════════════════════════════
+    // 🧩 SharedWorker 兼容（只读旁听，不改 GMGN 行为）
+    // GMGN 默认把部分 WS 放进 SharedWorker（行情/公共频道在 domain-workers，
+    // 战壕在 workers/gmgn.*.js），降级时又回到页面主线程。2026-12 实测推特/钱包
+    // 仍在页面 v2/ws；这里预先旁听 GMGN Worker 的 port，若以后这两个频道
+    // 挪进 Worker 也能照常播报（两条路由同时到达时由 Tab 内 + SW 去重）。
+    // 只在 port 上额外挂一个 message 监听：不调 start()、不改 postMessage、
+    // 不碰 MessagePort / Object 原型。
+    // ════════════════════════════════════════════════════════
+    function isGmgnWorkerUrl(scriptURL) {
+        try {
+            const parsed = new URL(String(scriptURL), location.href);
+            const host = String(parsed.hostname || '').toLowerCase();
+            if (host !== 'gmgn.ai' && !host.endsWith('.gmgn.ai')) return false;
+            return parsed.pathname.indexOf('/workers/') !== -1
+                || parsed.pathname.indexOf('/domain-workers/') !== -1;
+        } catch (error) {
+            return false;
+        }
+    }
+
+    /**
+     * Worker → 页面消息里取出推特/钱包数据：
+     * - domain-workers：{ k:'app', m:{ type:'ws.data', channel, payload:[...] } }
+     * - gmgn 插件 Worker：{ type:'message', pluginName, res:{ channel, data:[...] } }
+     */
+    function readWorkerFrame(message) {
+        if (!message || typeof message !== 'object') return null;
+        let channel = null;
+        let data = null;
+        const m = message.m;
+        if (message.k === 'app' && m && m.type === 'ws.data') {
+            channel = m.channel;
+            data = m.payload;
+        } else if (message.k === 'app' && m && m.type === 'xm.panelDelta') {
+            channel = TWITTER_CHANNEL;
+            data = readXMonitorPanelEvents(m.delta);
+        } else if (message.type === 'message' && message.res && typeof message.res === 'object') {
+            channel = message.res.channel;
+            data = message.res.data;
+        }
+        if (!PROTECTED_CHANNELS.has(channel) || !Array.isArray(data) || data.length === 0) return null;
+        return { channel, data };
+    }
+
+    // domain-worker（user-service）下发的是解码后的长字段名，映射回 v2/ws 原始短字段，
+    // 后续过滤、事件 ID、播报逻辑与主线程模式完全一致（多 Tab 混用两种模式也能互相去重）
+    const WALLET_LONG_TO_SHORT = {
+        side: 's',
+        chain: 'n',
+        commitment: 'cnt',
+        maker: 'm',
+        transaction_hash: 'h',
+        base_symbol: 'bs',
+        base_address: 'ba',
+        token_address: 'a',
+        cost_usd: 'cu',
+        amount_usd: 'au',
+        price_usd: 'pu',
+        base_total_supply: 'bts',
+        token_create_time: 'bct',
+        timestamp: 'ts',
+        is_open_or_close: 'ooc',
+        nick_name: 'nm',
+        seq_index: 'si'
+    };
+    const WALLET_LONG_KEYS = Object.keys(WALLET_LONG_TO_SHORT);
+
+    function normalizeWalletItem(item) {
+        if (!item || typeof item !== 'object' || item.s !== undefined || item.side === undefined) return item;
+        const short = {};
+        for (let i = 0; i < WALLET_LONG_KEYS.length; i++) {
+            const longKey = WALLET_LONG_KEYS[i];
+            if (item[longKey] !== undefined) short[WALLET_LONG_TO_SHORT[longKey]] = item[longKey];
+        }
+        if (item.id !== undefined) short.id = item.id;
+        if (item.si !== undefined) short.si = item.si;
+        return short;
+    }
+
+    // x-monitor-service 在 Worker 里消化推特推送，只把面板增量（xm.panelDelta）发给页面。
+    // full=true 是面板首屏/重连快照（含历史），不播；只取「我的」(user_tags 含 user) 且
+    // 足够新的条目，避免条目后续更新（补全/翻译）在 SW 去重窗口过后被重播。
+    const X_MONITOR_FRESH_MS = 90 * 1000;
+
+    function readXMonitorPanelEvents(delta) {
+        if (!delta || typeof delta !== 'object' || delta.full === true || !Array.isArray(delta.upserts)) return null;
+        const now = Date.now();
+        const items = [];
+        for (let i = 0; i < delta.upserts.length; i++) {
+            const upsert = delta.upserts[i];
+            const event = upsert && upsert.event;
+            if (!event || typeof event !== 'object') continue;
+            if (!Array.isArray(event.user_tags) || event.user_tags.indexOf('user') === -1) continue;
+            // 实测为毫秒字符串；万一改成秒级也按秒换算，避免全部被当成过期
+            let ts = Number(event.tw_timestamp);
+            if (Number.isFinite(ts) && ts > 0 && ts < 1e12) ts *= 1000;
+            if (Number.isFinite(ts) && ts > 0 && now - ts > X_MONITOR_FRESH_MS) continue;
+            const user = event.user && typeof event.user === 'object' ? event.user : {};
+            if (!user.screen_name) continue;
+            items.push({
+                i: event.id,
+                ti: event.tweet_id,
+                tw: event.tw_type,
+                ts: event.tw_timestamp,
+                u: { s: user.screen_name, n: user.name }
+            });
+        }
+        return items;
+    }
+
+    /** 排障用：记录 Worker 消息里出现过的频道名（最多 60 种），GMGN 改名/换频道时一眼可见 */
+    function countWorkerChannel(message) {
+        if (!message || typeof message !== 'object') return;
+        const m = message.m;
+        let name = null;
+        if (m && typeof m === 'object' && typeof m.channel === 'string') name = m.channel;
+        else if (m && typeof m === 'object' && typeof m.type === 'string') name = `type:${m.type}`;
+        else if (message.res && typeof message.res === 'object' && typeof message.res.channel === 'string') name = message.res.channel;
+        else if (typeof message.type === 'string') name = `type:${message.type}`;
+        if (!name) return;
+        const stats = transportStats.workerChannels;
+        if (stats[name] !== undefined) stats[name] += 1;
+        else if (Object.keys(stats).length < 60) stats[name] = 1;
+        if ((PROTECTED_CHANNELS.has(name) || name.startsWith('type:xm.')) && !transportStats.workerSamples[name]) {
+            try {
+                transportStats.workerSamples[name] = JSON.stringify(message).slice(0, 4000);
+            } catch (error) {
+                transportStats.workerSamples[name] = 'unserializable';
+            }
+        }
+    }
+
+    (function installSharedWorkerTap() {
+        if (!window.__GMGN_ORIGINAL_SHARED_WORKER && typeof window.SharedWorker === 'function') {
+            window.__GMGN_ORIGINAL_SHARED_WORKER = window.SharedWorker;
+        }
+        const NativeSharedWorker = window.__GMGN_ORIGINAL_SHARED_WORKER;
+        if (typeof NativeSharedWorker !== 'function') return;
+        const nativeAddListener = EventTarget.prototype.addEventListener;
+        const tappedPorts = new WeakSet();
+
+        function tapPort(port) {
+            if (!port || tappedPorts.has(port)) return;
+            tappedPorts.add(port);
+            nativeAddListener.call(port, 'message', function (event) {
+                if (window.__GMGN_AUDIO_INJECT_GENERATION !== injectionGeneration) return;
+                countWorkerChannel(event.data);
+                const frame = readWorkerFrame(event.data);
+                if (!frame || !isMonitorChannelEnabled(frame.channel)) return;
+                processMonitorData(frame.channel, frame.data, Date.now(), 'worker');
+            });
+        }
+
+        const TappedSharedWorker = function SharedWorker(scriptURL, options) {
+            const worker = options !== undefined
+                ? new NativeSharedWorker(scriptURL, options)
+                : new NativeSharedWorker(scriptURL);
+            try {
+                if (isGmgnWorkerUrl(scriptURL)) {
+                    tapPort(worker.port);
+                    transportStats.tappedWorkers.push(String(scriptURL).split('?')[0].split('/').pop());
+                    if (transportStats.tappedWorkers.length > 20) transportStats.tappedWorkers.shift();
+                }
+            } catch (error) {
+                // 旁听失败不影响 GMGN 自己的 Worker
+            }
+            return worker;
+        };
+        TappedSharedWorker.prototype = NativeSharedWorker.prototype;
+        try {
+            Object.setPrototypeOf(TappedSharedWorker, NativeSharedWorker);
+        } catch (error) { /* ignore */ }
+        window.SharedWorker = TappedSharedWorker;
+    })();
 
     // ════════════════════════════════════════════════════════
     // 📝 GMGN 备注被动嗅探（推特备注 / 钱包备注）

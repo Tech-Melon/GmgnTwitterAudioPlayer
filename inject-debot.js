@@ -81,20 +81,12 @@
         if (typeof d.debot === 'boolean') window.__GMGN_ENABLE_DEBOT = d.debot;
     });
 
-    function isSilentFollower() {
-        const filter = window.__GMGN_FILTER;
-        return !!(filter
-            && filter.ready === true
-            && filter.roleKnown === true
-            && filter.isProcessor !== true);
-    }
-
+    // 多开时每个 Tab 都上报，由 SW 协调器按 eventId 去重（不再按播放角色在 MAIN 层丢弃）
     function canEmitTwitter() {
         if (window.__DEBOT_AUDIO_INJECT_GENERATION !== injectionGeneration) return false;
         if (!window.__GMGN_AUDIO_ENABLED) return false;
         if (window.__GMGN_ENABLE_TWITTER === false) return false;
         if (window.__GMGN_ENABLE_DEBOT !== true) return false;
-        if (isSilentFollower()) return false;
         return true;
     }
 
@@ -103,7 +95,6 @@
         if (!window.__GMGN_AUDIO_ENABLED) return false;
         if (window.__GMGN_ENABLE_WALLET === false) return false;
         if (window.__GMGN_ENABLE_DEBOT !== true) return false;
-        if (isSilentFollower()) return false;
         return true;
     }
 

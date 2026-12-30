@@ -371,8 +371,13 @@ function isCurrentPlatformEnabled() {
     return false;
 }
 
+/**
+ * 所有存活 Tab 都上报（事件已在 inject / 上报前过滤成用户关注的少量条目），
+ * SW 按 eventId 去重后交给播放 Tab。只让播放 Tab 上报时，它一旦卡顿/被冻结，
+ * 或各 Tab 订阅的链不同，其它 Tab 收到的推送会被全部丢掉（多开漏播）。
+ */
 function canSubmitMonitorEvents() {
-    return isLocalProcessor && hasLiveExtensionContext() && isCurrentPlatformEnabled();
+    return hasLiveExtensionContext() && isCurrentPlatformEnabled();
 }
 
 /**
@@ -434,7 +439,6 @@ function startMonitorHeartbeat() {
 }
 
 function submitMonitorEvent(kind, eventId, payload) {
-    // 非 Processor Tab 静默：不进入 Background 串行链，从源头去掉 N 倍负载
     if (!canSubmitMonitorEvents()) return;
     try {
         chrome.runtime.sendMessage({
@@ -458,8 +462,13 @@ function submitMonitorEvent(kind, eventId, payload) {
                 return;
             }
             if (response.not_processor === true || response.isProcessor === false) {
-                // 协调器已切换角色时，立刻收敛本地状态
-                applyProcessorRole(false, null);
+                // 协调器已切换角色时，立刻收敛本地状态；比本地更旧的 epoch 回包（投递期间本 Tab 已接手）不降级
+                const responseEpoch = Number(response.processorEpoch);
+                const staleResponse = isLocalProcessor
+                    && Number.isFinite(responseEpoch)
+                    && Number.isFinite(currentProcessorEpoch)
+                    && responseEpoch < currentProcessorEpoch;
+                if (!staleResponse) applyProcessorRole(false, null);
             } else if (response.isProcessor === true && Number.isFinite(Number(response.processorEpoch))) {
                 applyProcessorRole(true, response.processorEpoch);
             }
@@ -490,6 +499,45 @@ function snapshotCoordinatorRuntimeState() {
     };
 }
 
+// 冷却状态只用于切换播放 Tab 时交接：高峰期每条事件都序列化 3 张表 + 多钱包计数，
+// 再经 SW 克隆两次，是协调链变慢的主要来源。按 1s 节流，交接时最多丢失 1s 内的冷却记录。
+const RUNTIME_STATE_SNAPSHOT_INTERVAL_MS = 1000;
+let lastRuntimeStateSnapshotAt = 0;
+let runtimeStateTrailingTimer = null;
+let runtimeStateAppliedEpoch = null;
+
+function snapshotCoordinatorRuntimeStateThrottled() {
+    const now = Date.now();
+    const wait = RUNTIME_STATE_SNAPSHOT_INTERVAL_MS - (now - lastRuntimeStateSnapshotAt);
+    if (wait > 0) {
+        // 节流期内的变化由尾部补发，突发结束后协调器仍能拿到最新冷却（交接时不丢）
+        if (!runtimeStateTrailingTimer) {
+            runtimeStateTrailingTimer = setTimeout(pushRuntimeStateTrailing, wait);
+        }
+        return undefined;
+    }
+    lastRuntimeStateSnapshotAt = now;
+    return snapshotCoordinatorRuntimeState();
+}
+
+function pushRuntimeStateTrailing() {
+    runtimeStateTrailingTimer = null;
+    if (!isLocalProcessor || !Number.isFinite(currentProcessorEpoch) || !hasLiveExtensionContext()) return;
+    lastRuntimeStateSnapshotAt = Date.now();
+    try {
+        chrome.runtime.sendMessage({
+            type: 'GMGN_RUNTIME_STATE',
+            processorEpoch: currentProcessorEpoch,
+            runtimeState: snapshotCoordinatorRuntimeState()
+        }, () => {
+            // 读取 lastError 避免未处理告警；失败无需处理，下次事件会再带上
+            void chrome.runtime.lastError;
+        });
+    } catch (error) {
+        reportExtensionMessageFailure('冷却状态同步失败', error);
+    }
+}
+
 function applyCoordinatorRuntimeState(state) {
     if (!state || typeof state !== 'object') return;
     restoreCoordinatorMap(walletLastPlayed, state.walletLastPlayed);
@@ -514,7 +562,7 @@ function notifyCoordinatorComplete(eventIds) {
             type: 'GMGN_EVENT_COMPLETE',
             eventIds: ids,
             processorEpoch: sentAsProcessor ? currentProcessorEpoch : null,
-            runtimeState: sentAsProcessor ? snapshotCoordinatorRuntimeState() : undefined
+            runtimeState: sentAsProcessor ? snapshotCoordinatorRuntimeStateThrottled() : undefined
         }, (response) => {
             if (chrome.runtime.lastError) {
                 reportExtensionMessageFailure('事件完成回报失败', chrome.runtime.lastError);
@@ -3933,7 +3981,6 @@ function handleTwitterMsg(e) {
     const detail = e && e.detail ? e.detail : {};
     const triggers = Array.isArray(detail.triggers) ? detail.triggers : [];
     if (!e || e.__gmgnCoordinated !== true) {
-        // 非播放 Tab：静默丢弃本机 WSS 副本，避免多开 N 倍压垮协调链
         if (!canSubmitMonitorEvents()) return;
         const eventId = detail.eventId || `twitter_fallback_${hashMonitorPayload(triggers)}`;
         const semanticKey = detail.semanticKey || `twitter_semantic_${hashMonitorPayload(
@@ -4259,7 +4306,6 @@ async function handleWalletMsg(e) {
         if (!item) return;
         // 高频 transferOut/transferIn/callOut 等与播报无关，不写日志也不进入 Background 串行链。
         if (item.s !== 'buy' && item.s !== 'sell') return;
-        // 非播放 Tab：静默，不写诊断、不上报，只靠心跳维持候选资格
         if (!canSubmitMonitorEvents()) return;
         if (isCacheReady && !isWalletChainEnabled(item, configCache.walletFilters && configCache.walletFilters.walletChains, configCache.walletFilters && configCache.walletFilters.customChains)) {
             logWalletSkip('该链播报未启用', item, { chain: item.n || '' });
@@ -4784,9 +4830,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return false;
     }
 
-    // 收到派发即成为（或保持）Processor，并开启全量上报
+    // 协调器每个 epoch 只下发一次冷却状态（接手播放权时）；按 epoch 记账应用一次。
+    // 不能用「本地是否已是 Processor」判断：角色常先由注册回包/ROLE 消息到达，那样会漏掉交接状态。
     applyProcessorRole(true, msg.processorEpoch);
-    applyCoordinatorRuntimeState(msg.runtimeState);
+    const deliveredEpoch = Number(msg.processorEpoch);
+    if (msg.runtimeState && Number.isFinite(deliveredEpoch) && runtimeStateAppliedEpoch !== deliveredEpoch) {
+        runtimeStateAppliedEpoch = deliveredEpoch;
+        applyCoordinatorRuntimeState(msg.runtimeState);
+    }
     const processing = msg.kind === 'twitter'
         ? Promise.resolve().then(() => handleTwitterMsg({
             detail: msg.payload || {},
@@ -4808,7 +4859,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({
             ok: true,
             disposition: scheduled ? 'pending' : 'complete',
-            runtimeState: snapshotCoordinatorRuntimeState()
+            runtimeState: snapshotCoordinatorRuntimeStateThrottled()
         });
     }).catch((error) => {
         sendResponse({ ok: false, error: String(error && error.message ? error.message : error) });

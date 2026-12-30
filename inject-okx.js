@@ -89,13 +89,7 @@
         if (typeof d.wallet === 'boolean') window.__GMGN_ENABLE_WALLET = d.wallet;
         if (typeof d.okx === 'boolean') window.__GMGN_ENABLE_OKX = d.okx;
     });
-    function isSilentFollower() {
-        const filter = window.__GMGN_FILTER;
-        return !!(filter
-            && filter.ready === true
-            && filter.roleKnown === true
-            && filter.isProcessor !== true);
-    }
+    // 多开时每个 Tab 都上报，由 SW 协调器按 eventId 去重（不再按播放角色在 MAIN 层丢弃）
     function isCurrentGeneration() {
         return window.__OKX_AUDIO_INJECT_GENERATION === injectionGeneration;
     }
@@ -104,7 +98,6 @@
         if (!window.__GMGN_AUDIO_ENABLED) return false;
         if (window[channelFlag] === false) return false;
         if (window.__GMGN_ENABLE_OKX !== true) return false;
-        if (isSilentFollower()) return false;
         return true;
     }
     /** 白名单 = 已绑定铃声账号 ∪ OKX 关注账号；推荐流里的陌生账号一律不播 */

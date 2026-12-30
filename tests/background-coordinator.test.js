@@ -610,3 +610,177 @@ test('playback retry clears dispatch mark so the event can be replayed again', (
     coordinator.clearDispatched('e1');
     assert.equal(coordinator.isDispatchedBy('e1', 1, 'doc-1'), false);
 });
+
+test('multi-tab: duplicate copies from every tab are answered at the entry without extra deliveries', async () => {
+    const harness = createBackgroundHarness();
+    const tabs = [1, 2, 3, 4, 5].map((id) => ({ tab: { id: 900 + id }, documentId: `doc-${900 + id}` }));
+    for (const sender of tabs) {
+        await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: false }, sender);
+    }
+    const deliveries = [];
+    harness.setTabsSendHandler((tabId, message, callback) => {
+        if (message.type === 'GMGN_PROCESSOR_PING' || message.type === 'GMGN_PROCESSOR_ROLE') {
+            callback({ ok: true });
+            return;
+        }
+        deliveries.push({ tabId, eventId: message.eventId, hasState: message.runtimeState !== undefined });
+        callback({ ok: true, disposition: 'pending', runtimeState: { cooldown: deliveries.length } });
+    });
+
+    const ingest = (sender, eventId) => harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'wallet',
+        eventId,
+        payload: { item: { h: eventId, s: 'buy', cnt: 'processed' } }
+    }, sender);
+    const firstCopies = await Promise.all(tabs.map((sender) => ingest(sender, 'wallet_multi_a')));
+    const secondCopies = await Promise.all(tabs.map((sender) => ingest(sender, 'wallet_multi_b')));
+
+    assert.equal(deliveries.length, 2);
+    assert.ok(deliveries.every((d) => d.tabId === 901));
+    assert.equal(firstCopies.filter((r) => r.duplicate === true).length, 4);
+    assert.equal(secondCopies.filter((r) => r.duplicate === true).length, 4);
+    // 冷却状态只在 Processor 首次拿到派发时下发，后续同一 Processor 不再整表克隆
+    assert.deepEqual(deliveries.map((d) => d.hasState), [false, false]);
+});
+
+test('multi-tab: an unresponsive processor is replaced by the reporting tab on the first event', async () => {
+    const harness = createBackgroundHarness();
+    const frozen = { tab: { id: 801 }, documentId: 'doc-801' };
+    const alive = { tab: { id: 802 }, documentId: 'doc-802' };
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: true }, frozen);
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: false }, alive);
+
+    const deliveries = [];
+    harness.setTabsSendHandler((tabId, message, callback) => {
+        if (tabId === 801) {
+            callback({ ok: false });
+            return;
+        }
+        if (message.type === 'GMGN_PROCESSOR_PING' || message.type === 'GMGN_PROCESSOR_ROLE') {
+            callback({ ok: true });
+            return;
+        }
+        deliveries.push({ tabId, eventId: message.eventId, hasState: message.runtimeState !== undefined });
+        callback({ ok: true, disposition: 'pending', runtimeState: {} });
+    });
+
+    const response = await harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'twitter',
+        eventId: 'twitter_frozen_processor',
+        payload: { triggers: [{ id: 'alice' }] }
+    }, alive);
+
+    assert.equal(response.ok, true);
+    assert.equal(response.isProcessor, true);
+    assert.equal(response.processorTabId, 802);
+    assert.deepEqual(deliveries.map((d) => [d.tabId, d.eventId]), [[802, 'twitter_frozen_processor']]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(harness.sessionState.gmgnEventCoordinatorState.processor.tabId, 802);
+});
+
+test('slow processor round-trips do not queue later events behind earlier ones', async () => {
+    const harness = createBackgroundHarness();
+    const sender = { tab: { id: 701 }, documentId: 'doc-701' };
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: true }, sender);
+    const sentAt = {};
+    harness.setTabsSendHandler((_tabId, message, callback) => {
+        if (message.type !== 'GMGN_PROCESS_EVENT') {
+            callback({ ok: true });
+            return;
+        }
+        sentAt[message.eventId] = Date.now();
+        // 模拟 GMGN 页面主线程繁忙：每次应答 300ms
+        setTimeout(() => callback({ ok: true, disposition: 'pending' }), 300);
+    });
+    const ingest = (eventId) => harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'wallet',
+        eventId,
+        payload: { item: { h: eventId, s: 'buy', cnt: 'processed' } }
+    }, sender);
+    const results = await Promise.all(['wallet_slow_1', 'wallet_slow_2', 'wallet_slow_3'].map(ingest));
+    assert.ok(results.every((r) => r.ok === true && r.isProcessor === true));
+    const spread = sentAt.wallet_slow_3 - sentAt.wallet_slow_1;
+    assert.ok(spread < 150, `later events waited ${spread}ms for earlier round-trips`);
+});
+
+test('concurrent failover replays each pending event to the new processor exactly once', async () => {
+    const harness = createBackgroundHarness();
+    const frozen = { tab: { id: 711 }, documentId: 'doc-711' };
+    const backup = { tab: { id: 712 }, documentId: 'doc-712' };
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: true }, frozen);
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: false }, backup);
+    const deliveries = [];
+    harness.setTabsSendHandler((tabId, message, callback) => {
+        if (tabId === 711) {
+            callback({ ok: false });
+            return;
+        }
+        if (message.type === 'GMGN_PROCESS_EVENT') deliveries.push(`${tabId}:${message.eventId}`);
+        callback({ ok: true, disposition: 'pending' });
+    });
+    const ingest = (eventId) => harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'twitter',
+        eventId,
+        payload: { triggers: [{ id: eventId }] }
+    }, frozen);
+    const results = await Promise.all(['tw_fail_1', 'tw_fail_2', 'tw_fail_3'].map(ingest));
+    assert.ok(results.every((r) => r.ok === true));
+    const to712 = deliveries.filter((d) => d.startsWith('712:'));
+    assert.deepEqual([...to712].sort(), ['712:tw_fail_1', '712:tw_fail_2', '712:tw_fail_3']);
+});
+
+test('a slow but alive processor keeps the role: ping succeeds and delivery is retried', async () => {
+    const harness = createBackgroundHarness();
+    const busy = { tab: { id: 721 }, documentId: 'doc-721' };
+    const other = { tab: { id: 722 }, documentId: 'doc-722' };
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: true }, busy);
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: false }, other);
+    let attempts = 0;
+    harness.setTabsSendHandler((tabId, message, callback) => {
+        if (message.type !== 'GMGN_PROCESS_EVENT') {
+            callback({ ok: true });
+            return;
+        }
+        assert.equal(tabId, 721);
+        attempts += 1;
+        // 第一次投递被拒（模拟超时），第二次正常
+        callback(attempts === 1 ? { ok: false } : { ok: true, disposition: 'pending' });
+    });
+    const response = await harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'wallet',
+        eventId: 'wallet_busy_retry',
+        payload: { item: { h: '0x721', s: 'buy', cnt: 'processed' } }
+    }, other);
+    assert.equal(response.ok, true);
+    assert.equal(response.forwarded, true);
+    assert.equal(response.processorTabId, 721);
+    assert.equal(attempts, 2);
+});
+
+test('failover prefers a foreground tab over the background reporter', async () => {
+    const harness = createBackgroundHarness();
+    const dead = { tab: { id: 731 }, documentId: 'doc-731' };
+    const reporter = { tab: { id: 732 }, documentId: 'doc-732' };
+    const foreground = { tab: { id: 733 }, documentId: 'doc-733' };
+    await harness.dispatch({ type: 'GMGN_REGISTER_MONITOR', visible: true }, dead);
+    await harness.dispatch({ type: 'GMGN_MONITOR_HEARTBEAT', visible: false }, reporter);
+    await harness.dispatch({ type: 'GMGN_MONITOR_HEARTBEAT', visible: true }, foreground);
+    harness.setTabsSendHandler((tabId, _message, callback) => {
+        callback(tabId === 731 ? { ok: false } : { ok: true, disposition: 'pending' });
+    });
+    const response = await harness.dispatch({
+        type: 'GMGN_INGEST_EVENT',
+        kind: 'twitter',
+        eventId: 'tw_prefers_foreground',
+        payload: { triggers: [{ id: 'fg' }] }
+    }, reporter);
+    assert.equal(response.ok, true);
+    assert.equal(response.processorTabId, 733);
+    assert.equal(response.isProcessor, false);
+    assert.equal(response.not_processor, true);
+});

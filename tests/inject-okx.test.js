@@ -158,14 +158,15 @@ test('wallet: dictionary, chain and block filters apply in MAIN world', () => {
     assert.equal(events.wallet[0].__gmgnWalletEnvelope, true);
     assert.equal(events.wallet[0].item.n, 'sol');
 });
-test('platform switch off or follower tab stays silent', () => {
+test('platform switch off stays silent; non-playing tabs still report for coordinator dedup', () => {
     const { window, events } = createPage();
     syncFilter(window, { okx: false });
     const ws = new window.WebSocket(PUBLIC_URL);
     ws.receive(tradeFrame('KolWallet111', 'tx5'));
+    assert.equal(events.wallet.length, 0);
     syncFilter(window, { isProcessor: false });
     ws.receive(tradeFrame('KolWallet111', 'tx6'));
-    assert.equal(events.wallet.length, 0);
+    assert.equal(events.wallet.length, 1);
 });
 test('hidden tab keeps monitored subscriptions; other channels and visible tabs pass', () => {
     const { window, document } = createPage({ hidden: true });
